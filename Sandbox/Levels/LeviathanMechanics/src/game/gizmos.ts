@@ -41,7 +41,7 @@ export class Gizmos {
     this.lines.visible = on;
     if (!on) return;
     this.n = 0;
-    for (const l of pack.levs) {
+    for (const l of pack.live) {
       // minimum turning circles on both sides of the head
       const rx = Math.cos(l.yaw),
         rz = -Math.sin(l.yaw);
@@ -52,12 +52,11 @@ export class Gizmos {
       this.seg([t[0] - 1, t[1], t[2]], [t[0] + 1, t[1], t[2]], [1, 1, 1]);
       this.seg([t[0], t[1] - 1, t[2]], [t[0], t[1] + 1, t[2]], [1, 1, 1]);
       // planned breach arc ahead
-      if (l.role === "hunter" || l.role === "helix" || l.role === "blocker") {
-        const kind = l.role === "blocker" ? "block" : pack.formation === "helix" ? "helix" : pack.formation === "spiral" ? "spiral" : "zigzag";
+      if (l.mode === "hunt") {
         let prev: number[] | null = null;
         for (let d = 0; d <= 130; d += 3) {
           const z = l.z + d;
-          const [u, h] = pack.pattern(l, kind, z);
+          const [u, h] = pack.pattern(l, pack.tactic, z);
           const x = world.cx(z) + u;
           const p = [x, world.floor(x, z) + h, z];
           if (prev) this.seg(prev, p, h > 0 ? [0.3, 0.85, 1] : [0.2, 0.3, 0.6]);
@@ -68,7 +67,7 @@ export class Gizmos {
     for (const r of [...pack.rays.values()].flat())
       for (let i = 3; i < r.pts.length; i += 3)
         this.seg(r.pts.slice(i - 3, i), r.pts.slice(i, i + 3), r.chosen ? [0.3, 1, 0.35] : [0.7, 0.18, 0.12]);
-    for (const r of pack.rings) this.loop(r.x, r.z, r.r, (x, z) => world.floor(x, z) + 1, r.kind === "encircle" ? [1, 0.3, 0.3] : [0.8, 0.5, 1]);
+    for (const r of pack.rings) this.loop(r.x, r.z, r.r, (x, z) => world.floor(x, z) + 1, [1, 0.3, 0.3]);
     const g = this.lines.geometry;
     g.setDrawRange(0, this.n);
     g.attributes.position.needsUpdate = true;

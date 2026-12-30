@@ -26,7 +26,12 @@ export interface Command {
   trackYaw: number | null;
 }
 
-export type Role = "hunter" | "blocker" | "sentinel" | "encircler" | "helix";
+/**
+ * hunt: patterned chase. lurk: hidden beside an ambush point. leap/strike: the attack arc.
+ * herd: snakes across one fork branch. trap: circles a bowl then closes it.
+ * drag: carries a caught vehicle underground. sink: dives away to recover.
+ */
+export type Mode = "hunt" | "lurk" | "leap" | "strike" | "herd" | "trap" | "drag" | "sink";
 
 export function makePackGenomes(species: SpeciesId, count: number, lengthScale: number, seed: string): Genome[] {
   const rng = new Rng(seed);
@@ -37,7 +42,8 @@ export function makePackGenomes(species: SpeciesId, count: number, lengthScale: 
   for (let i = 0; i < count; i++) {
     const g = makeGenome(strain, { abilities: [1, 2] }, rng.fork("g" + i), taken);
     // Longer bodies gain segments; the taper profile and segment pitch are untouched.
-    g.segs = Math.min(128, Math.round(g.segs * lengthScale));
+    // head bones (<= 39) + segments must fit MAX_BONES
+    g.segs = Math.min(150, Math.round(g.segs * lengthScale));
     out.push(g);
   }
   return out;
@@ -87,17 +93,29 @@ export class Leviathan implements Actor {
   avoidPitch = 0;
   yielding = false;
 
-  // ---- behaviour ----
-  role: Role = "hunter";
+  // ---- behaviour (written by the pack director) ----
+  active = false;
+  mode: Mode = "hunt";
+  modeT = 0;
   slot = 0;
   lunge = 0;
   recover = 3;
   breaching = false;
   above = false;
   depth = 10;
-  /** sentinel trigger latch */
-  triggered = 0;
-  orbitDir = 1;
+  /** vehicle id being hunted */
+  prey = 0;
+  /** true while the mouth can catch a vehicle */
+  biting = false;
+  /** ambush / trap centre */
+  ax = 0;
+  az = 0;
+  /** orbit radius while lurking or trapping */
+  ar = 30;
+  /** fork branch being blocked (-1 / +1) */
+  side = 1;
+  /** fork or bowl id the current job belongs to */
+  job = -1;
   dbgTarget: [number, number, number] = [0, 0, 0];
   /** occupied spheres sampled along the body: x,y,z,r,arc */
   readonly occ: Float32Array;
@@ -109,7 +127,7 @@ export class Leviathan implements Actor {
   br = 0;
 
   constructor(
-    readonly id: number,
+    public id: number,
     readonly genome: Genome,
   ) {
     this.sp = SPECIES[genome.strain.species];
@@ -132,6 +150,36 @@ export class Leviathan implements Actor {
     this.dy = 0;
     this.dz = Math.cos(yaw);
     this.trail.reset(x, y, z, this.dx, 0, this.dz);
+    this.yawRate = this.pitchRate = this.roll = this.avoidYaw = this.avoidPitch = 0;
+    this.sampleBody();
+  }
+
+  /** Lay the body along a circle so it enters its orbit already curved. */
+  placeArc(cx: number, cz: number, r: number, theta: number, dir: number, y: (x: number, z: number) => number) {
+    const span = Math.min(this.length + 8, r * Math.PI * 1.85);
+    const at = (s: number) => {
+      const a = theta - (dir * s) / r;
+      const x = cx + Math.cos(a) * r,
+        z = cz + Math.sin(a) * r;
+      return [x, y(x, z), z, -Math.sin(a) * dir, Math.cos(a) * dir] as const;
+    };
+    const tail = at(span);
+    this.trail.reset(tail[0], tail[1], tail[2], tail[3], 0, tail[4]);
+    for (let s = span - 0.6; s > 0; s -= 0.6) {
+      const p = at(s);
+      this.trail.push(p[0], p[1], p[2], 0, 1, 0);
+    }
+    const h = at(0);
+    this.x = h[0];
+    this.y = h[1];
+    this.z = h[2];
+    this.dx = h[3];
+    this.dy = 0;
+    this.dz = h[4];
+    this.yaw = Math.atan2(h[3], h[4]);
+    this.pitch = 0;
+    this.yawRate = this.pitchRate = this.roll = 0;
+    this.trail.push(this.x, this.y, this.z, 0, 1, 0);
     this.sampleBody();
   }
 

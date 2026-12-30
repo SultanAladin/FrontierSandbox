@@ -1,15 +1,18 @@
 import type { SpeciesId } from "../specimens/creatures/species";
 
 export type Biome = "canyon" | "forest" | "dunes";
-export type Formation = "auto" | "spiral" | "zigzag" | "helix" | "herd" | "sentinel" | "encircle";
+/** Traversal pattern used by chasing leviathans. Chosen by the director, never by the player. */
+export type Formation = "spiral" | "zigzag" | "helix";
 export type DustPreset = "low" | "medium" | "high";
 
 export interface Settings {
   species: SpeciesId;
   biome: Biome;
+  /** Permanent chasers; ambushers, herders and trappers are added by the director. */
   pack: number;
+  /** Vehicles on the track, including the player. */
+  racers: number;
   lengthScale: number;
-  formation: Formation;
   dustPreset: DustPreset;
   /** Resolution scale of the raymarched dust volume (0 disables it). */
   DustResolutionScale: number;
@@ -24,9 +27,9 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   species: "reaver",
   biome: "canyon",
-  pack: 2,
-  lengthScale: 1.35,
-  formation: "auto",
+  pack: 3,
+  racers: 20,
+  lengthScale: 2,
   dustPreset: "medium",
   DustResolutionScale: 0.35,
   RaymarchStepCount: 22,
@@ -40,16 +43,6 @@ export const DUST_PRESETS: Record<DustPreset, { DustResolutionScale: number; Ray
   low: { DustResolutionScale: 0, RaymarchStepCount: 0 }, // plume-only fallback
   medium: { DustResolutionScale: 0.35, RaymarchStepCount: 22 },
   high: { DustResolutionScale: 0.5, RaymarchStepCount: 36 },
-};
-
-export const FORMATION_LABEL: Record<Formation, string> = {
-  auto: "Auto director",
-  spiral: "Spiral / corkscrew",
-  zigzag: "Zig-zag",
-  helix: "Double helix",
-  herd: "Blockers & herders",
-  sentinel: "Sentinel ambush",
-  encircle: "Encirclement",
 };
 
 export const FIXED_DT = 1 / 60;

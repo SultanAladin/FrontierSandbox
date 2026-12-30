@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { SPECIES, SPECIES_IDS, type SpeciesId } from "./specimens/creatures/species";
-import { DEFAULTS, DUST_PRESETS, FORMATION_LABEL, type Biome, type DustPreset, type Formation, type Settings } from "./game/config";
+import { DEFAULTS, DUST_PRESETS, type Biome, type DustPreset, type Settings } from "./game/config";
 import { Engine, type Telemetry } from "./game/engine";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -104,25 +104,23 @@ export default function App() {
                       <option value="dunes">Sand dunes</option>
                     </select>
                   </Field>
-                  <Field label="Formation">
-                    <select className={sel} value={cfg.formation} onChange={(e) => (set("formation", e.target.value as Formation), blur(e))}>
-                      {Object.entries(FORMATION_LABEL).map(([k, v]) => (
-                        <option key={k} value={k}>
-                          {v}
-                        </option>
+                  <Field label="Vehicles">
+                    <select className={sel} value={cfg.racers} onChange={(e) => (set("racers", Number(e.target.value)), blur(e))}>
+                      {[1, 8, 20].map((n) => (
+                        <option key={n}>{n}</option>
                       ))}
                     </select>
                   </Field>
-                  <Field label="Pack size">
+                  <Field label="Chasing pack">
                     <select className={sel} value={cfg.pack} onChange={(e) => (set("pack", Number(e.target.value)), blur(e))}>
-                      {[1, 2, 3, 4].map((n) => (
+                      {[2, 3, 4].map((n) => (
                         <option key={n}>{n}</option>
                       ))}
                     </select>
                   </Field>
                   <Field label="Body length">
                     <select className={sel} value={cfg.lengthScale} onChange={(e) => (set("lengthScale", Number(e.target.value)), blur(e))}>
-                      {[1, 1.35, 1.7, 2].map((n) => (
+                      {[1.35, 1.7, 2, 2.4].map((n) => (
                         <option key={n} value={n}>
                           ×{n}
                         </option>
@@ -183,16 +181,23 @@ export default function App() {
               <div className="text-base text-stone-100">
                 {tel.speed.toFixed(0)} km/h <span className="ml-3 text-stone-400">{(tel.distance / 1000).toFixed(2)} km</span>
               </div>
-              <div className={tel.integrity < 35 ? "text-orange-400" : "text-stone-400"}>Hull {tel.integrity.toFixed(0)}%</div>
-              <div className={tel.lunge ? "text-orange-300" : "text-stone-300"}>
-                {tel.name}: {tel.range.toFixed(0)} m {side}, {depthText}
+              <div className="text-stone-300">
+                Place {tel.position} · {tel.remaining} of {tel.total} running
               </div>
+              <div className={tel.integrity < 35 ? "text-orange-400" : "text-stone-400"}>Hull {tel.integrity.toFixed(0)}%</div>
+              {tel.name && (
+                <div className={tel.lunge ? "text-orange-300" : "text-stone-300"}>
+                  {tel.name}: {tel.range.toFixed(0)} m {side}, {depthText}
+                </div>
+              )}
               {cfg.gizmos && (
                 <div className="mt-1 border-t border-stone-700 pt-1 text-stone-400">
                   <div>
                     {tel.strain} · {tel.length.toFixed(0)} m · R<sub>min</sub> {tel.turnRadius.toFixed(1)} m
                   </div>
-                  <div>formation {tel.formation} · camera {tel.camera}</div>
+                  <div>
+                    {tel.active} leviathans active · camera {tel.camera}
+                  </div>
                   <div>
                     min forward {tel.minForward.toFixed(1)} m/s · pack gap {tel.minClear > 50 ? "—" : tel.minClear.toFixed(1) + " m"} · corrections {tel.contacts}
                   </div>
@@ -223,10 +228,12 @@ export default function App() {
       )}
 
       {tel?.dead && (
-        <div className="absolute inset-0 grid place-items-center">
-          <div className="rounded-sm border border-stone-600 bg-stone-950/85 px-8 py-5 text-center">
-            <div className="text-lg">Vehicle disabled</div>
-            <div className="mb-3 text-stone-400">{(tel.distance / 1000).toFixed(2)} km survived</div>
+        <div className="pointer-events-none absolute inset-x-0 top-1/4 grid place-items-center">
+          <div className="pointer-events-auto rounded-sm border border-stone-600 bg-stone-950/85 px-8 py-5 text-center">
+            <div className="text-lg">{tel.cause === "crush" ? "Crushed" : tel.cause === "swallowed" ? "Taken under" : "Vehicle wrecked"}</div>
+            <div className="mb-3 text-stone-400">
+              Place {tel.finishedAt} of {tel.total} · {(tel.distance / 1000).toFixed(2)} km
+            </div>
             <button className={btn} onClick={() => engine.current?.respawn()}>
               New run (R)
             </button>

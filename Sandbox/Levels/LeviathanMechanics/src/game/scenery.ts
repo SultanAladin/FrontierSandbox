@@ -11,7 +11,7 @@ const BEHIND = 95;
 
 function columns() {
   const half: number[] = [];
-  for (let u = 0; u <= 92; u += u < 28 ? 1.8 : u < 68 ? 2.1 : 5) half.push(u);
+  for (let u = 0; u <= 98; u += u < 28 ? 1.8 : u < 88 ? 2.2 : 5) half.push(u);
   return [...half.slice(1).reverse().map((v) => -v), ...half];
 }
 

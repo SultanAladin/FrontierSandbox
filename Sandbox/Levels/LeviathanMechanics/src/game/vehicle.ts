@@ -1,11 +1,9 @@
 /**
- * "Mule 6x6": an original six-wheeled recovery truck, authored from primitives.
+ * Vehicle physics for the "Mule 6x6" (model lives in fleet.ts).
  * Grounded arcade-sim: tyre grip with slip, weight transfer, damped suspension, and hard
  * clamps on every collision impulse so nothing ever launches it.
  */
-import * as THREE from "three";
 import { clamp, damp, lerp, wrapA } from "../specimens/core/util";
-import { patch } from "../specimens/render/shared";
 import type { Leviathan } from "./leviathan";
 import type { Prop, World } from "./world";
 
@@ -29,7 +27,7 @@ export interface Hit {
   prop?: Prop;
 }
 
-const WHEELS: [number, number][] = [
+export const WHEELS: [number, number][] = [
   [-1.25, 1.75], [1.25, 1.75], [-1.25, -0.55], [1.25, -0.55], [-1.25, -1.9], [1.25, -1.9],
 ];
 
@@ -41,26 +39,26 @@ export class Vehicle {
   vx = 0;
   vz = 20;
   vy = 0;
-  private yawRate = 0;
+  yawRate = 0;
   pitch = 0;
   roll = 0;
   integrity = 100;
   hurt = 0;
-  dead = 0;
+  alive = true;
+  /** true while in a leviathan's jaws */
+  held = false;
   private hitCool = 0;
   grounded = true;
-  private spin = 0;
-  private steerVis = 0;
-  private lane = 0;
-  private stuck = 0;
-  private backing = 0;
+  spin = 0;
+  steerVis = 0;
+  /** suspension travel per wheel, for rendering */
+  readonly wheelY = new Float32Array(6);
 
-  readonly group = new THREE.Group();
-  private wheels: THREE.Group[] = [];
-
-  constructor() {
-    this.build();
-  }
+  constructor(
+    readonly id: number,
+    readonly player: boolean,
+    readonly color: number,
+  ) {}
 
   get speed() {
     return Math.hypot(this.vx, this.vz);
@@ -76,46 +74,14 @@ export class Vehicle {
     this.vz = t[1] * 18;
     this.vy = 0;
     this.integrity = 100;
-    this.dead = 0;
+    this.alive = true;
+    this.held = false;
     this.hurt = 0;
   }
 
-  /** Simple lane-keeping driver used until the player touches the controls. */
-  autopilot(world: World, props: Prop[]): Input {
-    const ahead = 16 + this.speed * 0.7;
-    const tz = this.z + ahead;
-    let u = 0;
-    for (const i of world.islandsNear(tz)) {
-      if (tz > i.z0 - 30 && this.z < i.z0 + i.len && Math.abs(this.lane - i.off) < i.w + 5) u = i.off + (this.lane >= i.off ? 1 : -1) * (i.w + 7);
-    }
-    for (const p of props) {
-      if (p.kind === "shrub" || p.z < this.z + 3 || p.z > this.z + 38) continue;
-      const pu = p.x - world.cx(p.z);
-      if (Math.abs(pu - u) < p.r + 3) u = pu + (u >= pu ? 1 : -1) * (p.r + 4);
-    }
-    this.lane = damp(this.lane, u, 3, 1 / 60);
-    const tx = world.cx(tz) + world.lane(this.lane);
-    const err = wrapA(Math.atan2(tx - this.x, tz - this.z) - this.yaw);
-    // pinned against rock: back out on opposite lock, then carry on
-    this.stuck = this.speed < 3 ? this.stuck + 1 / 60 : 0;
-    if (this.stuck > 1) {
-      this.backing = 1.6;
-      this.stuck = 0;
-    }
-    if (this.backing > 0) {
-      this.backing -= 1 / 60;
-      return { steer: clamp(err * 2, -1, 1), throttle: -1, brake: false };
-    }
-    return { steer: clamp(-err * 2.6, -1, 1), throttle: this.speed < 27 ? 1 : 0, brake: false };
-  }
-
-  update(dt: number, input: Input, world: World, levs: Leviathan[], props: Prop[], invulnerable: boolean, onHit: (h: Hit) => void) {
+  update(dt: number, input: Input, world: World, levs: Leviathan[], invulnerable: boolean, onHit: (h: Hit) => void) {
     this.hitCool = Math.max(0, this.hitCool - dt);
     this.hurt = Math.max(0, this.hurt - dt * 1.4);
-    if (this.dead > 0) {
-      this.dead += dt;
-      input = { throttle: 0, steer: 0, brake: true };
-    }
     let fx = Math.sin(this.yaw),
       fz = Math.cos(this.yaw);
     // right-hand axis
@@ -151,7 +117,7 @@ export class Vehicle {
     this.z += this.vz * dt;
 
     this.collideTerrain(world, invulnerable, onHit);
-    this.collideProps(world, props, invulnerable, onHit);
+    this.collideProps(world, invulnerable, onHit);
     this.collideLeviathans(world, levs, invulnerable, onHit);
 
     // ---- suspension
@@ -183,20 +149,14 @@ export class Vehicle {
 
     this.spin += (vf / 0.66) * dt;
     this.steerVis = damp(this.steerVis, -steer, 10, dt);
-    this.group.position.set(this.x, this.y, this.z);
-    this.group.rotation.set(this.pitch, this.yaw, this.roll, "YXZ");
-    this.wheels.forEach((w, i) => {
-      w.position.y = clamp(hs[i] + 0.66 - this.y, -0.35, 0.3);
-      w.rotation.y = i < 2 ? this.steerVis : 0;
-      w.children[0].rotation.x = this.spin;
-    });
+    for (let i = 0; i < 6; i++) this.wheelY[i] = clamp(hs[i] + 0.66 - this.y, -0.35, 0.3);
   }
 
   private damage(amount: number, inv: boolean) {
-    if (inv || this.dead > 0) return;
+    if (inv) return;
+    amount *= 0.55;
     this.integrity = Math.max(0, this.integrity - amount);
     this.hurt = Math.min(1, this.hurt + amount / 18);
-    if (this.integrity === 0) this.dead = 0.001;
   }
 
   private collideTerrain(world: World, inv: boolean, onHit: (h: Hit) => void) {
@@ -209,7 +169,7 @@ export class Vehicle {
     const gz = (rock(nx0, nz0 + 0.8) - rock(nx0, nz0 - 0.8)) / 1.6;
     const g = Math.hypot(gx, gz);
     const u = this.x - world.cx(this.z);
-    const out = Math.abs(u) > world.def.halfWidth + 1.5;
+    const out = Math.abs(u) > world.width(this.z) + 1.5;
     if (g < 0.7 && !out) return;
     let nx: number, nz: number;
     if (g >= 0.7) {
@@ -225,11 +185,13 @@ export class Vehicle {
       this.z -= this.vz / 60;
       this.vx -= nx * vn * 1.15;
       this.vz -= nz * vn * 1.15;
-      this.vx *= 0.97;
-      this.vz *= 0.97;
+      // scrub speed in proportion to the impact only: grazing a wall must never stall the truck
+      const scrub = 1 - Math.min(0.03, -vn * 0.003);
+      this.vx *= scrub;
+      this.vz *= scrub;
       // swing the nose along the obstruction instead of bouncing off it
       const along = Math.atan2(this.vx, this.vz);
-      this.yaw += clamp(wrapA(along - this.yaw), -0.06, 0.06);
+      if (this.vx * Math.sin(this.yaw) + this.vz * Math.cos(this.yaw) > 0) this.yaw += clamp(wrapA(along - this.yaw), -0.09, 0.09);
       if (-vn > 6 && this.hitCool === 0) {
         this.hitCool = 0.4;
         this.damage((-vn - 5) * 0.4, inv);
@@ -240,8 +202,10 @@ export class Vehicle {
     this.z += nz * 0.12;
   }
 
-  private collideProps(world: World, props: Prop[], inv: boolean, onHit: (h: Hit) => void) {
-    for (const p of props) {
+  private collideProps(world: World, inv: boolean, onHit: (h: Hit) => void) {
+    const c0 = Math.floor((this.z - 6) / 40),
+      c1 = Math.floor((this.z + 6) / 40);
+    for (let c = c0; c <= c1; c++) for (const p of world.propsIn(c)) {
       if (world.smashed.has(p.id) || Math.abs(p.z - this.z) > 6) continue;
       const dx = this.x - p.x,
         dz = this.z - p.z;
@@ -252,9 +216,9 @@ export class Vehicle {
         nz = dz / d;
       const vn = this.vx * nx + this.vz * nz;
       if (vn >= 0) continue;
-      if (p.mass < 2500 && -vn > 4) {
+      if (p.mass < 2500 && -vn > 0.5) {
         // momentum exchange: light props give way and cost a little speed
-        const dv = Math.min(MAX_DV, (-vn * p.mass) / (MASS + p.mass)) * 1.15;
+        const dv = Math.min(MAX_DV, (-vn * p.mass) / (MASS + p.mass)) * (-vn > 4 ? 1.15 : 0.6);
         this.vx += nx * dv;
         this.vz += nz * dv;
         world.smashed.add(p.id);
@@ -264,10 +228,14 @@ export class Vehicle {
         const dv = -vn * 1.12;
         this.vx += nx * dv;
         this.vz += nz * dv;
-        this.vx *= 0.93;
-        this.vz *= 0.93;
+        const scrub = 1 - Math.min(0.07, -vn * 0.006);
+        this.vx *= scrub;
+        this.vz *= scrub;
         this.x += nx * (need - d);
         this.z += nz * (need - d);
+        // glance off to whichever side the nose already favours, instead of stopping dead
+        const side = nx * Math.cos(this.yaw) - nz * Math.sin(this.yaw) >= 0 ? 1 : -1;
+        this.yaw = wrapA(this.yaw + side * 0.025);
         if (-vn > 5 && this.hitCool === 0) {
           this.hitCool = 0.4;
           this.damage((-vn - 4) * 0.5, inv);
@@ -293,8 +261,17 @@ export class Vehicle {
         if (d >= need || d < 1e-3) continue;
         if (O[k + 1] + r < world.height(O[k], O[k + 2])) continue; // fully buried
         const h = Math.hypot(dx, dz) || 1;
-        const nx = dx / h,
+        let nx = dx / h,
           nz = dz / h;
+        // never pin a vehicle between a body and rock: slide it along the corridor instead
+        const px = this.x + nx * 3,
+          pz = this.z + nz * 3;
+        if (world.base(px, pz) - world.floor(px, pz) > 0.8) {
+          const t = world.tangent(this.z);
+          const s = dx * t[0] + dz * t[1] >= 0 ? 1 : -1;
+          nx = t[0] * s;
+          nz = t[1] * s;
+        }
         // glance: only part of the body's speed transfers
         const rv = (this.vx - l.dx * l.speed * 0.35) * nx + (this.vz - l.dz * l.speed * 0.35) * nz;
         const before = this.speed;
@@ -326,84 +303,5 @@ export class Vehicle {
         break;
       }
     }
-  }
-
-  // ------------------------------------------------------------------ model
-  private build() {
-    const mat = (color: number, rough = 0.75, metal = 0.25) => patch(new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal, flatShading: true }), { key: "car" });
-    const paint = mat(0x8a8268),
-      dark = mat(0x23241f, 0.85),
-      steel = mat(0x77787a, 0.45, 0.8),
-      rubber = mat(0x141414, 0.95, 0),
-      glass = mat(0x111b20, 0.15, 0.6),
-      stripe = mat(0xa4552a),
-      tail = new THREE.MeshBasicMaterial({ color: 0x8a1c10 }),
-      lamp = new THREE.MeshBasicMaterial({ color: 0xd9cfae });
-    const add = (g: THREE.BufferGeometry, m: THREE.Material, x: number, y: number, z: number, rx = 0, ry = 0, rz = 0, to: THREE.Object3D = this.group) => {
-      const mesh = new THREE.Mesh(g, m);
-      mesh.position.set(x, y, z);
-      mesh.rotation.set(rx, ry, rz);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      to.add(mesh);
-      return mesh;
-    };
-    const box = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
-    const cyl = (r: number, h: number, s = 8) => new THREE.CylinderGeometry(r, r, h, s);
-    /** side-profile extrusion, used for the sloped cab and hood */
-    const prism = (pts: [number, number][], width: number) => {
-      const s = new THREE.Shape(pts.map(([z, y]) => new THREE.Vector2(z, y)));
-      return new THREE.ExtrudeGeometry(s, { depth: width, bevelEnabled: true, bevelSize: 0.05, bevelThickness: 0.05, bevelSegments: 1 }).translate(0, 0, -width / 2).rotateY(-Math.PI / 2);
-    };
-    // ladder frame and skid plate
-    for (const s of [-0.65, 0.65]) add(box(0.18, 0.28, 5), dark, s, 0.05, -0.1);
-    add(box(1.7, 0.12, 1.4), steel, 0, -0.12, 1.9, -0.18);
-    // hood, cab, bed
-    add(prism([[1.0, 0.2], [2.55, 0.2], [2.62, 0.72], [1.0, 1.05]], 1.75), paint, 0, 0, 0);
-    add(prism([[-0.55, 0.2], [1.05, 0.2], [1.05, 1.05], [0.6, 1.95], [-0.55, 1.95]], 2.1), paint, 0, 0, 0);
-    add(box(1.9, 0.68, 0.06), glass, 0, 1.52, 0.85, -0.47);
-    for (const s of [-1.11, 1.11]) {
-      add(box(0.04, 0.55, 0.85), glass, s, 1.48, 0.05);
-      add(box(0.05, 0.14, 1.5), stripe, s, 0.82, 0.2);
-      add(box(0.3, 0.55, 2), paint, s * 0.93, 0.52, -1.65);
-      // fenders
-      for (const z of [1.75, -0.55, -1.9]) add(box(0.55, 0.12, 1.15), dark, s * 1.15, 0.62, z);
-      add(box(0.5, 0.1, 1.2), steel, s * 1.08, 0.05, 0.6);
-    }
-    add(box(2.2, 0.18, 2.3), dark, 0, 0.3, -1.6);
-    add(box(2.2, 0.6, 0.14), paint, 0, 0.6, -2.72);
-    // roll hoop, winch crane, spare wheel, fuel drums
-    for (const s of [-0.95, 0.95]) {
-      add(cyl(0.07, 1.6, 6), steel, s, 1.2, -0.75);
-      add(cyl(0.06, 1.9, 6), steel, s, 1.45, -1.55, -1.05);
-    }
-    add(cyl(0.07, 2, 6), steel, 0, 2.02, -0.75, 0, 0, Math.PI / 2);
-    add(box(0.2, 0.2, 1.7), dark, 0.35, 1.35, -2.1, -0.35);
-    add(cyl(0.22, 0.5), steel, 0.35, 0.65, -1.35, 0, 0, Math.PI / 2);
-    add(new THREE.TorusGeometry(0.45, 0.2, 6, 10), rubber, -0.45, 0.9, -1.7, Math.PI / 2 - 0.25);
-    add(cyl(0.3, 0.8), stripe, 0.55, 0.8, -2.25);
-    // bull bar, lamps, stacks, roof rack
-    for (const y of [0.25, 0.6]) add(cyl(0.07, 2.2, 6), dark, 0, y, 2.82, 0, 0, Math.PI / 2);
-    for (const s of [-0.75, -0.25, 0.25, 0.75]) add(cyl(0.05, 0.55, 6), dark, s, 0.42, 2.8);
-    for (const s of [-0.68, 0.68]) {
-      add(box(0.3, 0.16, 0.08), lamp, s, 0.56, 2.66);
-      add(box(0.22, 0.14, 0.05), tail, s, 0.65, -2.81);
-      add(cyl(0.11, 1.5, 6), dark, s * 1.5, 1.55, -0.62);
-    }
-    add(box(1.7, 0.08, 0.9), dark, 0, 2.08, 0);
-    for (const s of [-0.55, 0, 0.55]) add(box(0.34, 0.14, 0.12), lamp, s, 2.18, 0.45);
-    add(cyl(0.015, 1.6, 4), dark, -0.9, 2.8, -0.4);
-    // wheels
-    WHEELS.forEach(([u, f]) => {
-      const steerG = new THREE.Group();
-      steerG.position.set(u, 0, f);
-      const spinG = new THREE.Group();
-      steerG.add(spinG);
-      add(cyl(0.66, 0.52, 11), rubber, 0, 0, 0, 0, 0, Math.PI / 2, spinG);
-      add(cyl(0.34, 0.56, 6), steel, 0, 0, 0, 0, 0, Math.PI / 2, spinG);
-      for (let i = 0; i < 6; i++) add(box(0.54, 0.12, 0.2), rubber, 0, Math.cos(i * 1.047) * 0.66, Math.sin(i * 1.047) * 0.66, i * 1.047, 0, 0, spinG);
-      this.group.add(steerG);
-      this.wheels.push(steerG);
-    });
   }
 }
