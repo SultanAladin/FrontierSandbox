@@ -3,6 +3,10 @@
 Three.js (WebGL2) + React/Vite. Specimen bodies come from Demo 1 (`egoistinbox-hue/Frontier`,
 `03_LeviathanSpecimens`) and live in `src/specimens/`; their geometry is unchanged.
 
+## Secondary animation
+
+Leviathans require secondary animation.
+
 ## Where things are
 
 | What | File |
