@@ -1,0 +1,547 @@
+import * as THREE from "three";
+import { clamp, damp, sat, wrapA } from "../specimens/core/util";
+import { LeviathanView } from "../specimens/render/leviathans";
+import { G } from "../specimens/render/shared";
+import type { GroundProbe } from "../specimens/creatures/rig";
+import { LevAudio, type Source } from "./audio";
+import { FIXED_DT, type Settings } from "./config";
+import { Debris, Particles, PostPipeline } from "./fx";
+import { Gizmos } from "./gizmos";
+import { Leviathan, makePackGenomes } from "./leviathan";
+import { Pack } from "./pack";
+import { makeSky, Props, Terrain } from "./scenery";
+import { Vehicle, type Hit, type Input } from "./vehicle";
+import { MAX_BULGES, World, type Bulge } from "./world";
+
+export interface Telemetry {
+  speed: number;
+  distance: number;
+  integrity: number;
+  dead: boolean;
+  auto: boolean;
+  formation: string;
+  camera: string;
+  name: string;
+  strain: string;
+  length: number;
+  turnRadius: number;
+  range: number;
+  depth: number;
+  bearing: number;
+  minClear: number;
+  contacts: number;
+  minForward: number;
+  fps: number;
+  puffs: number;
+  lunge: boolean;
+}
+
+const CAMS = ["chase", "low", "leviathan", "overhead"];
+const STRIDE = 5;
+
+export class Engine {
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera = new THREE.PerspectiveCamera(64, 1, 0.5, 1400);
+  private view = new LeviathanView();
+  private sun = new THREE.DirectionalLight(0xffffff, 3);
+  private hemi = new THREE.HemisphereLight(0xffffff, 0x443322, 1);
+  private gizmos = new Gizmos();
+  private particles = new Particles();
+  private post!: PostPipeline;
+  private world!: World;
+  private terrain!: Terrain;
+  private props!: Props;
+  private debris!: Debris;
+  private sky!: THREE.Mesh;
+  private pack!: Pack;
+  private levs: Leviathan[] = [];
+  private car = new Vehicle();
+  private audio: LevAudio | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+  private keys = new Set<string>();
+  private auto = true;
+  private paused = false;
+  private cam = 0;
+  private camYaw = 0;
+  private shake = 0;
+  private raf = 0;
+  private last = 0;
+  private acc = 0;
+  private fps = 60;
+  private telT = 0;
+  private startZ = 0;
+  private run = 0;
+  private above: Uint8Array[] = [];
+  private emitT = 0;
+  private lastInput: Input = { throttle: 0, steer: 0, brake: false };
+  private ground: GroundProbe = { heightAt: (x, z) => this.world.height(x, z), water: -1e9 };
+  private ro: ResizeObserver;
+  touch: Input = { throttle: 0, steer: 0, brake: false };
+  onTelemetry: (t: Telemetry) => void = () => {};
+
+  constructor(
+    private el: HTMLElement,
+    public cfg: Settings,
+  ) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    el.appendChild(this.renderer.domElement);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    const s = this.sun.shadow.camera;
+    s.left = s.bottom = -75;
+    s.right = s.top = 75;
+    s.far = 320;
+    this.sun.shadow.bias = -0.0005;
+    this.sun.shadow.normalBias = 0.6;
+    this.restart();
+    window.addEventListener("keydown", this.onKey);
+    window.addEventListener("keyup", this.onKeyUp);
+    window.addEventListener("blur", this.onBlur);
+    window.addEventListener("pointerdown", this.unlockAudio);
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(el);
+    this.resize();
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  /** Apply settings; structural changes rebuild the run (one species per run). */
+  apply(next: Settings) {
+    const c = this.cfg;
+    const rebuild = next.species !== c.species || next.biome !== c.biome || next.pack !== c.pack || next.lengthScale !== c.lengthScale;
+    Object.assign(this.cfg, next);
+    this.audio?.mute(!next.audio);
+    if (rebuild) this.restart();
+  }
+
+  restart() {
+    const cfg = this.cfg;
+    this.run++;
+    const seed = `run${this.run}-${Math.floor(Math.random() * 1e6)}`;
+    // free the previous run's world geometry (car, specimens and particles are reused)
+    for (const o of [this.terrain?.mesh, this.props?.group, this.debris?.mesh, this.sky])
+      o?.traverse((n) => {
+        if (!(n instanceof THREE.Mesh)) return;
+        n.geometry.dispose();
+        (n.material as THREE.Material).dispose();
+      });
+    this.scene.clear();
+    this.world = new World(cfg.biome, seed);
+    const def = this.world.def;
+    const sunDir = new THREE.Vector3(0.62, 0.48, 0.42).normalize();
+    G.uSunDir.value.copy(sunDir);
+    G.uFogCol.value.set(def.horizon);
+    G.uFogSun.value.set(def.sun);
+    G.uFogDen.value = cfg.biome === "forest" ? 0.0052 : 0.0034;
+    G.uFogFall.value = 0.028;
+    G.uDust.value.set(def.dust);
+    this.sun.color.set(def.sun);
+    this.hemi.color.set(def.sky).lerp(new THREE.Color(0xffffff), 0.35);
+    this.hemi.groundColor.set(def.floor).multiplyScalar(0.6);
+    this.hemi.intensity = 1.5;
+    this.sky = makeSky(def.sky, def.horizon, def.sun, sunDir);
+    // image-based light so the specimens' metal reads under an overcast sky
+    const envScene = new THREE.Scene();
+    envScene.add(makeSky(def.sky, def.horizon, def.sun, sunDir));
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.envRT?.dispose();
+    this.envRT = pmrem.fromScene(envScene, 0.04, 1, 1200);
+    pmrem.dispose();
+    this.scene.environment = this.envRT.texture;
+    this.scene.environmentIntensity = 0.75;
+
+    this.terrain = new Terrain(this.world);
+    this.props = new Props(this.world);
+    this.debris = new Debris(cfg.biome === "dunes" ? 0x9a7a50 : def.wall);
+    this.post?.dispose();
+    this.post = new PostPipeline(new THREE.Color(def.dust).multiplyScalar(0.9));
+    this.particles.uCol.value.set(def.dust);
+
+    const genomes = makePackGenomes(cfg.species, cfg.pack, cfg.lengthScale, seed);
+    this.levs = genomes.map((g, i) => new Leviathan(this.run * 10 + i, g));
+    this.view.clearRigs();
+    this.view.retain(new Set(genomes.map((g) => g.strain.key)));
+
+    this.startZ = 0;
+    this.car.reset(this.world.cx(0), 0, this.world);
+    this.pack = new Pack(this.levs, this.world, seed, cfg);
+    this.pack.onLunge = (l) => this.audio?.jaw(this.distTo(l.x, l.y, l.z), this.panOf(l.x, l.z));
+    this.pack.spawn(this.car);
+    this.above = this.levs.map((l) => new Uint8Array(Math.ceil(l.genome.segs / STRIDE) + 1));
+    this.camYaw = this.car.yaw;
+
+    this.scene.add(this.sky, this.sun, this.sun.target, this.hemi, this.terrain.mesh, this.props.group, this.view.group, this.car.group, this.particles.mesh, this.debris.mesh, this.gizmos.lines);
+    this.resize();
+  }
+
+  /** New attempt on the same species, keeping settings. */
+  respawn() {
+    this.restart();
+  }
+
+  private resize() {
+    const w = this.el.clientWidth || 1,
+      h = this.el.clientHeight || 1;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    const pr = this.renderer.getPixelRatio();
+    this.post?.setSize(Math.round(w * pr), Math.round(h * pr));
+  }
+
+  private unlockAudio = () => {
+    if (!this.audio) {
+      try {
+        this.audio = new LevAudio();
+        this.audio.mute(!this.cfg.audio);
+      } catch {
+        return;
+      }
+    }
+    this.audio.resume();
+  };
+
+  private onKey = (e: KeyboardEvent) => {
+    if (e.target instanceof HTMLSelectElement || e.target instanceof HTMLInputElement) return;
+    this.unlockAudio();
+    const k = e.code;
+    if (k.startsWith("Arrow") || k === "Space") e.preventDefault();
+    if (["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(k)) this.auto = false;
+    this.keys.add(k);
+    if (e.repeat) return;
+    if (k === "KeyC") this.cycleCamera();
+    if (k === "KeyP") this.toggleAuto();
+    if (k === "KeyR") this.respawn();
+    if (k === "Escape") {
+      this.paused = !this.paused;
+      this.el.style.opacity = this.paused ? "0.5" : "1";
+    }
+  };
+  private onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+  private onBlur = () => this.keys.clear();
+  cycleCamera() {
+    this.cam = (this.cam + 1) % CAMS.length;
+  }
+  toggleAuto() {
+    this.auto = !this.auto;
+  }
+  takeWheel() {
+    this.auto = false;
+    this.unlockAudio();
+  }
+
+  private input(): Input {
+    if (this.auto) return this.car.autopilot(this.world, this.props.list);
+    const k = this.keys,
+      t = this.touch;
+    const on = (a: string, b: string) => (k.has(a) || k.has(b) ? 1 : 0);
+    return {
+      throttle: clamp(on("KeyW", "ArrowUp") - on("KeyS", "ArrowDown") + t.throttle, -1, 1),
+      steer: clamp(on("KeyD", "ArrowRight") - on("KeyA", "ArrowLeft") + t.steer, -1, 1),
+      brake: k.has("Space") || t.brake,
+    };
+  }
+
+  private distTo(x: number, y: number, z: number) {
+    const c = this.camera.position;
+    return Math.hypot(x - c.x, y - c.y, z - c.z);
+  }
+  private panOf(x: number, z: number) {
+    const e = this.camera.matrixWorld.elements;
+    const dx = x - this.camera.position.x,
+      dz = z - this.camera.position.z;
+    return clamp((dx * e[0] + dz * e[2]) / (Math.hypot(dx, dz) || 1), -0.9, 0.9);
+  }
+
+  private plume(x: number, y: number, z: number, n: number, spread: number, up: number, size: number, vx = 0, vz = 0) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2,
+        r = Math.random() * spread;
+      this.particles.emit(
+        x + Math.cos(a) * r * 0.25, y + Math.random(), z + Math.sin(a) * r * 0.25,
+        Math.cos(a) * r + vx, Math.random() * up, Math.sin(a) * r + vz,
+        this.world.def.sand ? 4 : 2.2, 1.4 + Math.random() * 2.2, size * 0.35, size * (0.8 + Math.random()),
+      );
+    }
+  }
+
+  private carHit = (h: Hit) => {
+    this.audio?.impact(h.force);
+    this.shake = Math.min(1.2, this.shake + h.force / 10);
+    this.plume(h.x, h.y - 0.5, h.z, 6, 5, 4, 1.6);
+    if (h.prop) {
+      this.debris.burst(h.x, h.y - 0.8, h.z, h.prop.kind === "shrub" ? 4 : 10, 6, 0.35, this.car.vx * 0.4, this.car.vz * 0.4);
+      this.props.dirty();
+    }
+  };
+
+  /** Entry/exit detection with hysteresis, plus smashing of props in the way. */
+  private surfaces() {
+    const w = this.world;
+    const tmp = [0, 0, 0, 0, 0, 0];
+    this.emitT += FIXED_DT;
+    const trickle = this.emitT > 0.09;
+    if (trickle) this.emitT = 0;
+    this.levs.forEach((l, li) => {
+      const st = this.above[li];
+      for (let k = 0; k < st.length; k++) {
+        const seg = k * STRIDE;
+        if (seg >= l.genome.segs) break;
+        let x = l.x,
+          y = l.y,
+          z = l.z,
+          r = l.headRadius;
+        if (k > 0) {
+          l.trail.at(l.offsets[seg], tmp);
+          [x, y, z] = tmp;
+          r = l.radii[seg];
+        }
+        const h = w.base(x, z);
+        const d = y - h;
+        const was = st[k];
+        const now = d > r * 0.15 ? 1 : d < -r * 0.45 ? 0 : was;
+        const near = Math.abs(z - this.car.z) < 220;
+        if (now !== was && near) {
+          if (k === 0) this.breach(l, x, h, z, r, now === 1);
+          else {
+            this.plume(x, h, z, 4, 4 + r, 7, r * 1.2);
+            if (k % 2 === 0) this.post.addPuff(x, h + 1.5, z, r * 2.2, 0.35, 8);
+            if (!w.def.sand && k % 3 === 0) this.debris.burst(x, h, z, 3, 6, 0.55);
+          }
+        } else if (trickle && near && Math.abs(d) < r && Math.random() < 0.3) this.plume(x, h, z, 1, 3, 3, r * 0.9);
+        st[k] = now;
+        if (k === 0) {
+          l.above = now === 1;
+          l.depth = h - (y + r);
+        }
+      }
+      l.breaching = l.above;
+      // the head ploughs through vegetation and loose rock
+      if (l.depth < 0.5 && l.y - w.base(l.x, l.z) < l.headRadius * 2) {
+        for (const p of this.props.list) {
+          if (w.smashed.has(p.id) || Math.abs(p.z - l.z) > 8) continue;
+          if (Math.hypot(p.x - l.x, p.z - l.z) < l.headRadius + p.r) {
+            w.smashed.add(p.id);
+            this.props.dirty();
+            this.debris.burst(p.x, p.y, p.z, p.kind === "boulder" ? 14 : 6, 9, p.kind === "boulder" ? 0.8 : 0.35, l.dx * 6, l.dz * 6);
+          }
+        }
+      }
+    });
+  }
+
+  private breach(l: Leviathan, x: number, h: number, z: number, r: number, exit: boolean) {
+    const sand = this.world.def.sand;
+    this.world.addCrater(x, z, clamp(r * 2.1, 3.5, 8), sand ? clamp(r * 0.65, 0.8, 2) : 0.4);
+    this.plume(x, h, z, 46, 7 + r * 2, exit ? 15 : 9, r * 1.7, l.dx * l.speed * 0.2, l.dz * l.speed * 0.2);
+    this.debris.burst(x, h, z, sand ? 8 : 30, sand ? 7 : 11, sand ? 0.3 : 0.8, l.dx * l.speed * 0.25, l.dz * l.speed * 0.25);
+    this.post.addPuff(x, h + 2.5, z, r * 3.2, sand ? 0.75 : 0.6, 14);
+    const d = this.distTo(x, h, z);
+    this.audio?.breach(d, this.panOf(x, z), sand, exit);
+    this.shake = Math.min(1.2, this.shake + 0.8 / (1 + (d / 30) ** 2));
+  }
+
+  /** Depth-proportional surface mounds; nothing at all past hideThreshold. */
+  private bulges() {
+    const w = this.world,
+      hide = this.cfg.hideThreshold,
+      out: (Bulge & { d: number })[] = [];
+    const tmp = [0, 0, 0, 0, 0, 0];
+    for (const l of this.levs) {
+      for (let seg = -1; seg < l.genome.segs; seg += 3) {
+        let x = l.x,
+          y = l.y,
+          z = l.z,
+          r = l.headRadius;
+        if (seg >= 0) {
+          l.trail.at(l.offsets[seg], tmp);
+          [x, y, z] = tmp;
+          r = l.radii[seg];
+        }
+        const d = Math.abs(z - this.car.z) + Math.abs(x - this.car.x);
+        if (d > 190) continue;
+        const depth = w.base(x, z) - (y + r);
+        if (depth >= hide) continue;
+        const near = Math.pow(1 - Math.max(0, depth) / hide, 1.5);
+        const emerged = sat(1 + depth / (r * 2.2));
+        const h = Math.min(1.7, r * 0.75) * near * emerged;
+        if (h > 0.04) out.push({ x, z, r: r * 2.4, h, d });
+      }
+    }
+    out.sort((a, b) => a.d - b.d);
+    w.bulges = out.slice(0, MAX_BULGES);
+  }
+
+  private step() {
+    this.lastInput = this.input();
+    this.car.update(FIXED_DT, this.lastInput, this.world, this.levs, this.props.list, this.cfg.invulnerable, this.carHit);
+    this.pack.update(FIXED_DT, this.car);
+    this.surfaces();
+  }
+
+  private frame = (now: number) => {
+    this.raf = requestAnimationFrame(this.frame);
+    const raw = this.last ? (now - this.last) / 1000 : FIXED_DT;
+    this.last = now;
+    this.fps = this.fps * 0.95 + (1 / Math.max(1e-3, raw)) * 0.05;
+    const dt = Math.min(0.1, raw);
+    if (!this.paused) {
+      this.acc += dt;
+      let n = 0;
+      while (this.acc >= FIXED_DT && n++ < 5) {
+        this.step();
+        this.acc -= FIXED_DT;
+      }
+      if (n >= 5) this.acc = 0;
+      G.uTime.value += dt;
+      this.bulges();
+      this.debris.update(dt, this.world);
+    }
+    this.props.update(this.car.z);
+    this.terrain.update(this.car.z);
+    this.particles.flush();
+    this.updateCamera(dt);
+    this.sky.position.copy(this.camera.position);
+    this.sun.target.position.set(this.car.x, 0, this.car.z + 25);
+    this.sun.position.copy(this.sun.target.position).addScaledVector(G.uSunDir.value, 140);
+    G.uFogBase.value = 0;
+    this.view.update(this.levs, this.paused ? 0 : dt, this.camera, this.ground, -1);
+    this.gizmos.update(this.cfg.gizmos, this.pack, this.world);
+    this.post.render(this.renderer, this.scene, this.camera, this.paused ? 0 : dt, this.cfg.DustResolutionScale, this.cfg.RaymarchStepCount, this.car.dead > 0 ? 0.6 : this.car.hurt);
+    this.sound();
+    this.telemetry(dt);
+  };
+
+  private nearest() {
+    let best = this.levs[0],
+      bd = Infinity;
+    for (const l of this.levs) {
+      const d = Math.hypot(l.x - this.car.x, l.y - this.car.y, l.z - this.car.z);
+      if (d < bd) {
+        bd = d;
+        best = l;
+      }
+    }
+    return [best, bd] as const;
+  }
+
+  private updateCamera(dt: number) {
+    const c = this.car,
+      cam = this.camera;
+    this.camYaw = wrapA(this.camYaw + wrapA(c.yaw - this.camYaw) * (1 - Math.exp(-4 * dt)));
+    const fx = Math.sin(this.camYaw),
+      fz = Math.cos(this.camYaw);
+    const mode = CAMS[this.cam];
+    let px: number, py: number, pz: number, lx: number, ly: number, lz: number;
+    if (mode === "low") {
+      px = c.x - fx * 8 + fz * 5;
+      pz = c.z - fz * 8 - fx * 5;
+      py = c.y + 1.2;
+      lx = c.x + fx * 16;
+      ly = c.y + 4;
+      lz = c.z + fz * 16;
+    } else if (mode === "leviathan") {
+      const [l] = this.nearest();
+      const gy = this.world.height(l.x, l.z);
+      px = l.x + Math.cos(l.yaw) * 34 - l.dx * 10;
+      pz = l.z - Math.sin(l.yaw) * 34 - l.dz * 10;
+      py = Math.max(l.y, gy) + 14;
+      lx = l.x - l.dx * 14;
+      ly = Math.max(l.y, gy);
+      lz = l.z - l.dz * 14;
+    } else if (mode === "overhead") {
+      px = c.x - fx * 45;
+      pz = c.z - fz * 45;
+      py = c.y + 92;
+      lx = c.x + fx * 25;
+      ly = c.y;
+      lz = c.z + fz * 25;
+    } else {
+      px = c.x - fx * 13.5;
+      pz = c.z - fz * 13.5;
+      py = c.y + 5.6;
+      lx = c.x + fx * 14;
+      ly = c.y + 2.6;
+      lz = c.z + fz * 14;
+    }
+    const gy = this.world.height(px, pz) + 1.4;
+    py = Math.max(py, gy);
+    if (mode === "chase" || mode === "low") {
+      cam.position.set(px, damp(cam.position.y || py, py, 8, dt), pz);
+    } else {
+      cam.position.x = damp(cam.position.x, px, 3, dt);
+      cam.position.y = damp(cam.position.y, py, 3, dt);
+      cam.position.z = damp(cam.position.z, pz, 6, dt) ;
+    }
+    this.shake = Math.max(0, this.shake - dt * 1.8);
+    const [l, d] = this.nearest();
+    const rumble = l.depth < 6 ? 0.12 / (1 + (d / 20) ** 2) : 0;
+    const a = this.paused ? 0 : (this.shake * 0.35 + rumble) * 0.8;
+    const t = G.uTime.value;
+    cam.position.x += Math.sin(t * 47) * a * 0.4;
+    cam.position.y += Math.sin(t * 61) * a * 0.4;
+    cam.lookAt(lx, ly, lz);
+  }
+
+  private sound() {
+    if (!this.audio) return;
+    const e = this.camera.matrixWorld.elements;
+    const sources: Source[] = this.paused
+      ? []
+      : this.levs.map((l) => ({ x: l.x, y: l.y, z: l.z, vx: l.dx * l.speed, vy: l.dy * l.speed, vz: l.dz * l.speed, depth: l.depth, radius: l.genome.R }));
+    this.audio.update(
+      { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z, vx: this.car.vx, vz: this.car.vz, rx: e[0], rz: e[2] },
+      sources,
+      this.paused ? 0 : this.car.speed,
+      this.lastInput.throttle,
+    );
+  }
+
+  private telemetry(dt: number) {
+    this.telT -= dt;
+    if (this.telT > 0) return;
+    this.telT = 0.12;
+    const [l, d] = this.nearest();
+    const c = this.car;
+    this.onTelemetry({
+      speed: c.speed * 3.6,
+      distance: Math.max(0, c.z - this.startZ),
+      integrity: c.integrity,
+      dead: c.dead > 0,
+      auto: this.auto,
+      formation: this.pack.formation,
+      camera: CAMS[this.cam],
+      name: l.genome.name,
+      strain: l.genome.strain.label,
+      length: l.length,
+      turnRadius: l.minRadius,
+      range: d,
+      depth: l.depth,
+      bearing: wrapA(Math.atan2(l.x - c.x, l.z - c.z) - c.yaw),
+      minClear: this.pack.minClear,
+      contacts: this.pack.contacts,
+      minForward: Math.min(...this.levs.map((q) => q.speed)),
+      fps: this.fps,
+      puffs: this.post.active,
+      lunge: this.levs.some((q) => q.lunge > 0),
+    });
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.raf);
+    this.ro.disconnect();
+    window.removeEventListener("keydown", this.onKey);
+    window.removeEventListener("keyup", this.onKeyUp);
+    window.removeEventListener("blur", this.onBlur);
+    window.removeEventListener("pointerdown", this.unlockAudio);
+    this.audio?.dispose();
+    this.post.dispose();
+    this.envRT?.dispose();
+    this.view.retain(new Set());
+    this.renderer.dispose();
+    this.renderer.domElement.remove();
+  }
+}
