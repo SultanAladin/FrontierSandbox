@@ -1,6 +1,7 @@
-# Carnivorous Plants — level 2
+# Carnivorous plants — level 2
 
-Level 2 of the sandbox: carnivorous plants.
+Level 2 of the sandbox: carnivorous plants. This folder holds the single build from
+`cinematic-3d-carnivorous-plant.zip`; the earlier plant variants and concept images have been removed.
 
 ## Needs further refinement
 
@@ -11,20 +12,15 @@ The plants' behaviour and species need to be refined further.
 2. **Behaviour is too primitive.** The behaviour is too primitive and unnatural — it looks almost like
    a low-poly game. This is for a AAA racing game.
 
-## What is in here
+## Layout
 
-Four builds were uploaded; none of them are byte-identical, so all four are kept.
-
-| Folder | Notes |
+| File | Role |
 | --- | --- |
-| `cinematic-3d-plant-specification/` | `src/three/engine.ts`, `predator.ts`, per-species files in `src/three/species/` |
-| `cinematic-3d-plant-specification-1/` | `src/three/game.ts`, `ProofSheet.tsx`, `speciesInfo.ts`, per-species files in `src/three/species/` |
-| `cinematic-3d-plant-specification-2/` | `src/plants/`, `src/world/field.ts`, `proofs/` (per-species and field screenshots) |
-| `carnivorous-plant-3d-specification/` | `src/three/game.ts`, `src/three/plants/` with `base.ts` and `index.ts`, `stage.ts`, `world.ts` |
-| `images/` | Concept art references |
-
-## Images
-
-16 images in total (7 concept art in `images/`, 9 proofs in
-`cinematic-3d-plant-specification-2/proofs/`). All of them are distinct — no two are duplicates, by
-checksum or by appearance.
+| `src/game/plant.ts` | Plant behaviour |
+| `src/game/flower.ts` | Flower |
+| `src/game/tube.ts` | Tubes and stalks |
+| `src/game/victims.ts` | Victims |
+| `src/game/collide.ts` | Collision |
+| `src/game/textures.ts` | Textures |
+| `src/game/fx.ts`, `audio.ts` | Effects, audio |
+| `src/game/world.ts`, `engine.ts` | World, rendering |
