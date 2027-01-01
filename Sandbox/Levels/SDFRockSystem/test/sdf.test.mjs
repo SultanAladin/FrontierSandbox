@@ -1,18 +1,25 @@
 /**
  * Headless checks for the SDF rock system. Run:  node test/sdf.test.mjs
- * (also runs the whole showcase field + a mini surface-nets mesh in Node,
- *  so builders.js / mesher.js are exercised exactly as in the browser.)
+ * Covers the field toolkit, the mesher, and the boolean structure of each
+ * of the five separate systems (canyon, cave, arch-bridge, ice, formations)
+ * exactly as they are built in the browser.
  */
 import assert from "assert";
 import {
-  catmullRom, lerp, makeRng, profileAt, sdCapsule, sdEllipsoid, sdRoundBox,
+  catmullRom, makeRng, profileAt, sdCapsule, sdEllipsoid, sdRoundBox,
   smin, smoothSubtract,
 } from "../src/sdf.js";
-import { DOMAIN, PRESETS, createWorld } from "../src/builders.js";
+import { DOMAIN } from "../src/terrain.js";
 import { makeGrid, meshSurfaceNets, sampleFieldSync } from "../src/mesher.js";
+import canyon from "../src/systems/canyon.js";
+import cave from "../src/systems/cave.js";
+import arch from "../src/systems/arch.js";
+import ice from "../src/systems/ice.js";
+import formations from "../src/systems/formations.js";
 
 let passed = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); passed++; console.log("  ✓", msg); };
+const mk = (sys) => sys.createWorld({ ...(sys.defaultOpts || {}), seed: 7 });
 
 console.log("sdf primitives");
 ok(sdCapsule(0, 0, 0, -2, 0, 0, 1, 2, 0, 0, 1) < 0, "point on capsule axis is inside");
@@ -30,71 +37,83 @@ ok(rngA.next() === rngB.next() && rngA.range(0, 10) === rngB.range(0, 10), "seed
 const spline = catmullRom([[0, 0, 0], [5, 2, 0], [10, 0, 5]], 8);
 ok(spline.length >= 17 && spline[0][0] === 0 && spline.at(-1)[2] === 5, "catmull-rom samples endpoints");
 
-console.log("showcase world field (boolean structure)");
-const world = createWorld({ ...PRESETS.showcase.opts, seed: 7, erosion: 0.75, strata: 1, canyonWidthScale: 1, caveScale: 1, snowline: 29 });
-const F = world.field;
-const L = world.landmarks;
-const meta = world.meta;
+console.log("system: canyon & gorge");
+const cw = mk(canyon), CF = cw.field, CL = cw.landmarks;
+const riv = cw.meta.river[Math.floor(cw.meta.river.length * 0.45)];
+ok(CF(riv.x, riv.y + 4, riv.z) > 0, "gorge air above the river is void");
+ok(CF(riv.x, riv.y - 2.5, riv.z) < 0, "rock below the river floor is solid");
+ok(CF(CL.slot.p[0], CL.slot.p[1], CL.slot.p[2]) < 0, "chockstone wedged in the slot is solid");
+ok(CF(CL.fin.p[0], CL.fin.p[1] - 4, CL.fin.p[2]) < 0, "fin blade is solid");
+ok(!CL.caveMouth && !CL.arch && !CL.bridge && cw.meta.caveSamples.length === 0, "canyon system has no cave/arch/bridge (separate systems)");
 
-// plateau solid, canyon void
-ok(F(30, 18, 40) < 0, "plateau interior is solid");
-const gorge = meta.river[Math.floor(meta.river.length * 0.45)];
-ok(F(gorge.x, gorge.y + 4, gorge.z) > 0, "gorge air above the river is void");
-ok(F(gorge.x, 22, gorge.z) > 0, "gorge cuts all the way to the rim");
+console.log("system: cave");
+const vw = mk(cave), VF = vw.field, VM = vw.meta;
+const cs = VM.caveSamples[Math.floor(VM.caveSamples.length * 0.55)];
+ok(VF(cs.p[0], cs.p[1], cs.p[2]) > 0, "cave tube centreline is void (a real tunnel)");
+ok(VF(VM.chamberB[0], VM.chamberB[1], VM.chamberB[2]) > 0, "back chamber centre is void");
+ok(VF(cs.p[0], cs.p[1] + cs.r + 2.5, cs.p[2]) < 0, "cave ceiling rock is solid");
+const chB = VM.chamberB;
+ok(VF(chB[0], vw.plateauHeight(chB[0], chB[2]) - 1.5, chB[2]) > 0, "entrance shaft is void up to the plateau surface");
+ok(VF(chB[0] - 4, chB[1] + 7, chB[2] + 3) < 0, "rock cover over the back chamber is solid");
+ok(!vw.landmarks.arch && !vw.landmarks.bridge, "cave system has no arch/bridge");
 
-// arch: crown solid, the opening under it void
-const arch = meta.archSamples[Math.floor(meta.archSamples.length / 2)];
-ok(F(arch.x, arch.y, arch.z) < 0, "arch crown is solid rock");
-ok(F(arch.x, arch.y - arch.r - 2.5, arch.z) > 0, "under-arch opening is void");
+console.log("system: arch & bridge");
+const aw = mk(arch), AF = aw.field, AM = aw.meta;
+const a0 = AM.archSamples[Math.floor(AM.archSamples.length / 2)];
+ok(AF(a0.x, a0.y, a0.z) < 0, "main arch crown is solid rock");
+ok(AF(a0.x, a0.y - a0.r - 2.5, a0.z) > 0, "under-arch opening is void");
+const a2 = AM.archList[1].samples[Math.floor(AM.archList[1].samples.length / 2)];
+ok(AF(a2.x, a2.y, a2.z) < 0, "second arch crown is solid rock");
+const deck = AM.bridgeSamples[Math.floor(AM.bridgeSamples.length / 2)];
+ok(AF(deck[0], deck[1], deck[2]) < 0, "bridge deck is solid");
+ok(AF(deck[0], deck[1] - 4.5, deck[2]) > 0, "under the bridge is void");
 
-// bridge: deck solid, below-deck void
-const deck = meta.bridgeSamples[Math.floor(meta.bridgeSamples.length / 2)];
-ok(F(deck[0], deck[1], deck[2]) < 0, "bridge deck is solid");
-ok(F(deck[0], deck[1] - 4.5, deck[2]) > 0, "under the bridge is void");
-
-// cave: tube centre void, wall beside it solid, chamber void
-const cs = meta.caveSamples[Math.floor(meta.caveSamples.length * 0.55)];
-ok(F(cs.p[0], cs.p[1], cs.p[2]) > 0, "cave tube centreline is void (a real tunnel)");
-const aboveCaveY = world.plateauHeight(cs.p[0] + 3, cs.p[2]) - 4;
-ok(F(cs.p[0] + 3, aboveCaveY, cs.p[2]) < 0, "rock above the cave (below plateau surface) is solid");
-ok(F(cs.p[0], cs.p[1] + cs.r + 2.5, cs.p[2]) < 0, "cave ceiling rock is solid");
-const ch = world.opts ? meta.chamberB : null;
-ok(F(ch[0], ch[1], ch[2]) > 0, "cave chamber centre is void");
-
-// hoodoo + fin landmarks sit in solid rock
-ok(F(L.hoodoo.p[0], L.hoodoo.p[1] - 2, L.hoodoo.p[2]) < 0, "hoodoo column is solid");
-ok(F(L.fin.p[0], L.fin.p[1] - 4, L.fin.p[2]) < 0, "fin blade is solid");
-ok(F(L.slot.p[0], L.slot.p[1], L.slot.p[2]) < 0, "chockstone wedged in the slot is solid");
-
-// field is (mostly) finite across the domain
-let finite = true;
-for (let x = -40; x <= 40 && finite; x += 8)
-  for (let y = -4; y <= 36 && finite; y += 8)
-    for (let z = -52; z <= 52 && finite; z += 8)
-      if (!Number.isFinite(F(x, y, z))) finite = false;
-ok(finite, "field finite across domain");
-
-console.log("ice field");
-ok(Number.isFinite(world.iceField(arch.x, arch.y - 3, arch.z)), "ice field finite under arch");
-const iceUnderArch = world.iceField(arch.x, arch.y - arch.r - 0.9, arch.z);
-ok(iceUnderArch < 2.5, "ice exists under the arch crown area (icicles)");
-ok(world.iceField(40, 30, 50) > 0, "no ice floating over the far plateau");
-
-console.log("paint produces sane colours");
+console.log("system: ice gorge");
+const iw = mk(ice), IF2 = iw.field, II = iw.iceField, IL = iw.landmarks;
+ok(iw.meta.hasIce, "ice field has formations");
 {
-  const out = [0, 0, 0];
-  world.paint(0, 20, 0, 0, 1, 0, 1, out);
-  ok(out.every((v) => v >= 0 && v <= 1.01), "paint returns linear RGB in [0,1]");
-  const snowWorld = createWorld({ ...PRESETS.ice.opts, seed: 3 });
-  const o2 = [0, 0, 0];
-  snowWorld.paint(-30, 34, 0, 0, 1, 0, 1, o2); // high + flat in ice climate
-  ok(o2[2] > 0.55 && o2[0] > 0.55, "ice climate paints bright snow high up");
+  const fp = IL.frozenFall.p; let best = 99;
+  for (let y = fp[1] - 9; y <= fp[1] + 9; y += 1.5) best = Math.min(best, II(fp[0] + 0.8, y, fp[2]));
+  ok(best < 0, "frozen waterfall sheet is solid ice against the wall");
+}
+{
+  const ip = IL.iceBridge.p;
+  ok(II(ip[0], ip[1] - 1.2, ip[2]) < 0, "ice bridge is solid ice");
+  ok(IF2(ip[0], ip[1] - 1.2, ip[2]) > 0, "ice bridge spans air in the rock field");
+}
+{
+  const sp = IL.slot.p, ip = IL.iceBridge.p;
+  const sep = Math.hypot(ip[0] - sp[0], ip[1] - sp[1], ip[2] - sp[2]);
+  ok(IF2(sp[0], sp[1], sp[2]) < 0 && sep > 4, `chockstone solid and clear of the ice bridge (${sep.toFixed(1)} m)`);
 }
 
-console.log("presets");
-for (const [k, p] of Object.entries(PRESETS)) {
-  const w = createWorld({ ...p.opts, seed: 11 });
-  ok(Number.isFinite(w.field(0, 10, 0)), `preset ${k} builds a finite field`);
+console.log("system: rock formations");
+const fw = mk(formations), FF = fw.field, FL = fw.landmarks;
+ok(fw.meta.river.length === 0, "formations system has no river (dry wash instead)");
+ok(FF(FL.hoodoo.p[0], FL.hoodoo.p[1] - 2, FL.hoodoo.p[2]) < 0, "hoodoo column is solid");
+ok(FF(FL.fin.p[0], FL.fin.p[1] - 4, FL.fin.p[2]) < 0, "fin blade is solid");
+ok(FF(FL.slot.p[0], FL.slot.p[1], FL.slot.p[2]) < 0, "chockstone wedged in the slot is solid");
+const gw = FL.gorge.p;
+ok(FF(gw[0], gw[1] - 6, gw[2]) > 0, "dry wash is a shallow air-filled swale");
+
+console.log("all systems: finite fields");
+for (const sys of [canyon, cave, arch, ice, formations]) {
+  const w = mk(sys); let finite = true;
+  for (let x = -40; x <= 40 && finite; x += 10)
+    for (let y = -4; y <= 36 && finite; y += 10)
+      for (let z = -52; z <= 52 && finite; z += 10)
+        if (!Number.isFinite(w.field(x, y, z)) || !Number.isFinite(w.iceField(x, y, z))) finite = false;
+  ok(finite, `${sys.id}: fields finite across the domain`);
+}
+
+console.log("paint");
+{
+  const out = [0, 0, 0];
+  vw.paint(0, 20, 0, 0, 1, 0, 1, out);
+  ok(out.every((v) => v >= 0 && v <= 1.01), "paint returns linear RGB in [0,1]");
+  const o2 = [0, 0, 0];
+  iw.paint(-30, 34, 0, 0, 1, 0, 1, o2);
+  ok(o2[2] > 0.55 && o2[0] > 0.55, "ice climate paints bright snow high up");
 }
 
 console.log("surface nets (mini sphere field)");

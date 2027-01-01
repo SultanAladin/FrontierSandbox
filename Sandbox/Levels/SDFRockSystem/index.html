@@ -3,219 +3,105 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Frontier — SDF Rock System · Caves, Canyons, Gorges, Arches & Ice</title>
+<title>Frontier SDF Rock System — Five Landscape Systems</title>
 <style>
   :root{
     --accent:#e8a34c; --accent2:#7fc7de; --panel:rgba(14,16,20,.78);
-    --panel-brd:rgba(255,255,255,.12); --txt:#eef1f4; --dim:#a7b0b8;
+    --panel-brd:rgba(255,255,255,.12); --txt:#eef1f4; --dim:#a7b0b8; --bg:#0b0d10;
   }
   *{box-sizing:border-box}
-  html,body{margin:0;height:100%;overflow:hidden;background:#0b0d10;color:var(--txt);
-    font-family:ui-sans-system,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-  #scene{position:fixed;inset:0}
-  #scene canvas{display:block}
-
-  .glass{background:var(--panel);border:1px solid var(--panel-brd);border-radius:14px;
-    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
-    box-shadow:0 10px 34px rgba(0,0,0,.45)}
-
-  /* title */
-  #title{position:fixed;top:14px;left:14px;padding:12px 16px;z-index:20;max-width:min(430px,86vw)}
-  #title h1{margin:0;font-size:19px;letter-spacing:.14em;font-weight:800}
-  #title h1 .sdf{color:var(--accent)}
-  #title p{margin:5px 0 0;font-size:12.5px;color:var(--dim);line-height:1.45}
-  #title p b{color:var(--txt)}
-
-  /* control panel */
-  #panel{position:fixed;left:14px;top:118px;width:288px;max-width:86vw;z-index:20;
-    padding:12px 14px 14px;max-height:calc(100vh - 210px);overflow-y:auto}
-  #panel h2{margin:2px 0 8px;font-size:11px;letter-spacing:.18em;color:var(--dim);font-weight:700}
-  .preset{display:block;width:100%;text-align:left;margin:0 0 7px;padding:9px 11px;border-radius:10px;
-    background:rgba(255,255,255,.06);border:1px solid var(--panel-brd);color:var(--txt);cursor:pointer}
-  .preset:hover{background:rgba(255,255,255,.11)}
-  .preset.active{border-color:var(--accent);background:rgba(232,163,76,.16)}
-  .preset .t{font-size:13px;font-weight:700}
-  .preset .d{font-size:11px;color:var(--dim);margin-top:2px;line-height:1.35}
-  .row{margin:10px 0 0}
-  .row label{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:4px}
-  .row label output{color:var(--accent);font-variant-numeric:tabular-nums;font-weight:700}
-  input[type=range]{width:100%;accent-color:var(--accent);height:20px;margin:0}
-  input[type=number],select{width:100%;background:rgba(255,255,255,.07);color:var(--txt);
-    border:1px solid var(--panel-brd);border-radius:8px;padding:6px 8px;font-size:13px}
-  .checks{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin-top:10px;font-size:12px}
-  .checks label{display:flex;gap:6px;align-items:center;color:var(--dim);cursor:pointer}
-  .checks input{accent-color:var(--accent)}
-  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:10px;
-    border:1px solid var(--panel-brd);background:rgba(255,255,255,.07);color:var(--txt);
-    padding:9px 12px;font-size:13px;font-weight:700;cursor:pointer}
-  .btn:hover{background:rgba(255,255,255,.13)}
-  .btn.primary{background:var(--accent);color:#1c1206;border-color:transparent;width:100%;margin-top:14px}
-  .btn.primary:hover{background:#f2b264}
-  .btnrow{display:flex;gap:8px;margin-top:8px}
-  .btnrow .btn{flex:1;font-size:12px;padding:8px 6px}
-  .btn.active{border-color:var(--accent);background:rgba(232,163,76,.18)}
-  .btn:disabled{opacity:.45;cursor:wait}
-  #stats{margin-top:12px;font-size:11.5px;line-height:1.6;color:var(--dim);
-    border-top:1px solid var(--panel-brd);padding-top:10px;font-variant-numeric:tabular-nums}
-  #stats b{color:var(--txt)}
-
-  /* camera tour bar */
-  #tours{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;z-index:20;
-    display:flex;gap:6px;padding:8px;max-width:94vw;overflow-x:auto}
-  #tours button{white-space:nowrap;border-radius:9px;border:1px solid var(--panel-brd);
-    background:rgba(255,255,255,.06);color:var(--txt);padding:8px 12px;font-size:12.5px;font-weight:600;cursor:pointer}
-  #tours button:hover{background:rgba(232,163,76,.25)}
-  #tours button.active{background:var(--accent);color:#1c1206;border-color:transparent}
-
-  /* how-it-works */
-  #how{position:fixed;right:14px;bottom:14px;z-index:20;width:300px;max-width:86vw;padding:10px 14px}
-  #how summary{cursor:pointer;font-size:12px;font-weight:800;letter-spacing:.12em;color:var(--accent)}
-  #how ol{margin:9px 0 4px;padding-left:18px;font-size:12px;line-height:1.65;color:var(--dim)}
-  #how ol b{color:var(--txt)}
-  #how ol .minus{color:#f08a6b;font-weight:800}
-  #how ol .plus{color:#9ad48a;font-weight:800}
-
-  /* 3d labels */
-  #labels{position:fixed;inset:0;pointer-events:none;z-index:10;overflow:hidden}
-  .lbl{position:absolute;transform:translate(-50%,-130%);white-space:nowrap;
-    font-size:11px;font-weight:700;letter-spacing:.02em;color:#fff;
-    background:rgba(10,12,15,.72);border:1px solid rgba(255,255,255,.25);
-    padding:4px 8px;border-radius:999px}
-  .lbl::after{content:"";position:absolute;left:50%;top:100%;transform:translateX(-50%);
-    border:5px solid transparent;border-top-color:rgba(10,12,15,.72)}
-
-  /* progress */
-  #progress{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:40;
-    width:min(420px,88vw);padding:18px 20px;text-align:center}
-  #progress .bar{height:10px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden;margin:12px 0 8px}
-  #progressBar{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .15s}
-  #progressText{font-size:12.5px;color:var(--dim)}
-
-  #hint{position:fixed;top:14px;right:14px;z-index:20;padding:9px 13px;font-size:12px;color:var(--dim)}
-  #hint b{color:var(--txt)}
-  @media (max-width:820px){
-    #how{display:none}
-    #panel{top:auto;bottom:74px;max-height:44vh}
-    #title p{display:none}
-    #hint{display:none}
-  }
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:ui-sans-system,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    background-image:radial-gradient(1100px 600px at 70% -10%, rgba(232,163,76,.12), transparent 60%),
+                     radial-gradient(900px 700px at 10% 110%, rgba(127,199,222,.10), transparent 60%)}
+  .wrap{max-width:1080px;margin:0 auto;padding:44px 22px 60px}
+  .eyebrow{font-size:12px;letter-spacing:.22em;color:var(--accent);font-weight:800}
+  h1{font-size:34px;margin:8px 0 10px;letter-spacing:.01em}
+  h1 .sdf{color:var(--accent)}
+  .lede{color:var(--dim);font-size:15.5px;line-height:1.65;max-width:760px;margin:0 0 8px}
+  .lede b{color:var(--txt)}
+  .lede code{background:rgba(255,255,255,.08);padding:1px 6px;border-radius:5px;font-size:13px}
+  h2{font-size:13px;letter-spacing:.18em;color:var(--dim);margin:34px 0 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(315px,1fr));gap:16px}
+  .card{display:block;text-decoration:none;color:var(--txt);background:var(--panel);
+    border:1px solid var(--panel-brd);border-radius:16px;padding:20px 20px 16px;
+    transition:border-color .15s, transform .15s, background .15s}
+  .card:hover{border-color:var(--accent);transform:translateY(-2px);background:rgba(20,23,28,.9)}
+  .card .num{font-size:11px;letter-spacing:.2em;color:var(--accent2);font-weight:800}
+  .card h3{margin:6px 0 6px;font-size:21px}
+  .card p{margin:0 0 12px;font-size:13px;line-height:1.55;color:var(--dim)}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+  .chip{font-size:11px;font-weight:700;color:var(--txt);background:rgba(255,255,255,.07);
+    border:1px solid var(--panel-brd);border-radius:999px;padding:3px 9px}
+  .open{font-size:13px;font-weight:800;color:var(--accent)}
+  .foot{margin-top:36px;color:var(--dim);font-size:12.5px;line-height:1.7}
+  .foot code{background:rgba(255,255,255,.08);padding:1px 6px;border-radius:5px}
+  .foot b{color:var(--txt)}
 </style>
 </head>
 <body>
-<div id="scene"></div>
-<div id="labels"></div>
+<div class="wrap">
+  <div class="eyebrow">FRONTIER · LEVEL DESIGN</div>
+  <h1><span class="sdf">SDF</span> Rock System</h1>
+  <p class="lede">Five <b>separate</b> landscape systems built from signed-distance fields — each with its own
+  recipe, its own layout and its own demo page. They share one engine (<code>src/sdf.js</code> field toolkit,
+  <code>src/terrain.js</code> composer, <code>src/mesher.js</code> Surface Nets) and one viewer, but nothing is
+  combined into one lazy showcase valley: open a system and that system is the demo.</p>
+  <p class="lede">Splines are boolean tools — subtracted to carve canyons and caves, unioned to grow arches,
+  bridges and hoodoos. Every placement derives from the splines, so reseeding rebuilds a coherent new landscape.</p>
 
-<header id="title" class="glass">
-  <h1>FRONTIER <span class="sdf">SDF ROCK SYSTEM</span></h1>
-  <p>One signed-distance field: <b>caves · canyon · gorge · slot · natural arch ·
-     rock bridge · pathways · hoodoos · ice</b>. Splines are boolean tools —
-     subtracted to carve, unioned to grow. Rebuilds the old
-     <i>formations.ts</i> rocks as merged solid instead of loose chunks.</p>
-</header>
+  <h2>THE FIVE SYSTEMS</h2>
+  <div class="grid">
+    <a class="card" href="canyon/">
+      <div class="num">SYSTEM 01</div>
+      <h3>Canyon &amp; Gorge</h3>
+      <p>One spline subtracted through a high desert plateau: ledged strata walls, a pinched narrows, slot tributary with chockstones, talus fans and the river.</p>
+      <div class="chips"><span class="chip">Spline gorge</span><span class="chip">Strata ledges</span><span class="chip">Slot tributary</span><span class="chip">Talus</span><span class="chip">Rim trail</span></div>
+      <div class="open">Open the Canyon demo →</div>
+    </a>
 
-<div id="hint" class="glass"><b>Drag</b> orbit · <b>wheel</b> zoom to cursor · <b>right-drag</b> pan · <b>double-click</b> focus · <b>V</b> fly cam</div>
+    <a class="card" href="cave/">
+      <div class="num">SYSTEM 02</div>
+      <h3>Cave System</h3>
+      <p>A walkable cave network inside the headwall: tube spline, three chambers, a fissure branch, speleothems — and a shaft dropping from the plateau into the back chamber.</p>
+      <div class="chips"><span class="chip">Tube + 3 chambers</span><span class="chip">Entrance shaft</span><span class="chip">Switchbacks</span><span class="chip">Speleothems</span></div>
+      <div class="open">Open the Cave demo →</div>
+    </a>
 
-<aside id="panel" class="glass">
-  <h2>PRESET WORLD</h2>
-  <div id="presetGrid"></div>
+    <a class="card" href="arch/">
+      <div class="num">SYSTEM 03</div>
+      <h3>Arch &amp; Bridge</h3>
+      <p>Spans across the gorge: a tall natural arch and a second smaller one, built as merged spline-rock, plus a parapet-lined rock bridge deck tying the rims together.</p>
+      <div class="chips"><span class="chip">Natural arch ×2</span><span class="chip">Bridge deck</span><span class="chip">Parapets</span><span class="chip">Walk-through openings</span></div>
+      <div class="open">Open the Arch &amp; Bridge demo →</div>
+    </a>
 
-  <h2 style="margin-top:16px">LANDSCAPE</h2>
-  <div class="row"><label>Seed <output id="seedOut"></output></label>
-    <input type="number" id="seedInput" value="7" step="1"></div>
-  <div class="row"><label>Erosion detail <output id="erosionOut"></output></label>
-    <input type="range" id="erosionRange" min="0" max="1.5" step="0.05" value="0.75"></div>
-  <div class="row"><label>Strata bands <output id="strataOut"></output></label>
-    <input type="range" id="strataRange" min="0.4" max="2.2" step="0.05" value="1"></div>
-  <div class="row"><label>Canyon width <output id="widthOut"></output></label>
-    <input type="range" id="widthRange" min="0.7" max="1.3" step="0.02" value="1"></div>
-  <div class="row"><label>Cave size <output id="caveOut"></output></label>
-    <input type="range" id="caveRange" min="0.7" max="1.45" step="0.02" value="1"></div>
-  <div class="row"><label>Snowline (m) <output id="snowOut"></output></label>
-    <input type="range" id="snowRange" min="8" max="40" step="1" value="29"></div>
+    <a class="card" href="ice/">
+      <div class="num">SYSTEM 04</div>
+      <h3>Ice Gorge</h3>
+      <p>Winter takes the gorge: a frozen waterfall solved onto the true wall face, an ice bridge wedged across the slot, icicle curtains and a frozen cave pool.</p>
+      <div class="chips"><span class="chip">Frozen waterfall</span><span class="chip">Ice bridge</span><span class="chip">Icicles</span><span class="chip">Frozen pool</span></div>
+      <div class="open">Open the Ice demo →</div>
+    </a>
 
-  <h2 style="margin-top:16px">SUN (LIVE)</h2>
-  <div class="row"><label>Azimuth <output id="sunAzOut"></output></label>
-    <input type="range" id="sunAzRange" min="0" max="360" step="1" value="215"></div>
-  <div class="row"><label>Elevation <output id="sunElRangeOut"></output></label>
-    <input type="range" id="sunElRange" min="6" max="75" step="1" value="32"></div>
-
-  <h2 style="margin-top:16px">SECTION SLICE (SHOWS THE CAVES ARE REAL)</h2>
-  <div class="row"><label>Slice plane X <output id="sliceOut"></output></label>
-    <input type="range" id="sliceRange" min="-44" max="44" step="0.5" value="44">
-    <div class="checks" style="margin-top:2px"><label><input type="checkbox" id="sliceCheck"> Enable slice</label></div></div>
-
-  <h2 style="margin-top:16px">CAMERA</h2>
-  <div class="btnrow" style="margin-top:0">
-    <button class="btn" id="camOrbitBtn">◎ Orbit</button>
-    <button class="btn" id="camFlyBtn">Unreal fly · WASD</button>
-  </div>
-  <div style="font-size:11px;color:var(--dim);margin-top:6px;line-height:1.55">
-    Fly: <b style="color:var(--txt)">drag</b> look · <b style="color:var(--txt)">WASD</b> move ·
-    <b style="color:var(--txt)">Q/E</b> down/up · <b style="color:var(--txt)">Shift</b> boost ·
-    <b style="color:var(--txt)">wheel</b> speed <span id="flySpeedOut" style="color:var(--accent);font-weight:700">×1.0</span><br>
-    Orbit: wheel zooms to cursor · double-click rock to focus · <b style="color:var(--txt)">V</b> toggles fly · <b style="color:var(--txt)">Esc</b> exits fly
-  </div>
-
-  <h2 style="margin-top:16px">QUALITY &amp; VIEW</h2>
-  <div class="row"><label>Mesh resolution</label>
-    <select id="resolutionSelect">
-      <option value="1.6">Draft — fast preview</option>
-      <option value="1.05" selected>Balanced — recommended</option>
-      <option value="0.72">Cinematic — slow, fine caves</option>
-    </select></div>
-  <div class="checks">
-    <label><input type="checkbox" id="labelsCheck" checked> Labels</label>
-    <label><input type="checkbox" id="riverCheck" checked> River</label>
-    <label><input type="checkbox" id="dustCheck" checked> Dust motes</label>
-    <label><input type="checkbox" id="orbitCheck"> Auto-orbit</label>
-    <label><input type="checkbox" id="wireCheck"> Wireframe</label>
+    <a class="card" href="formations/">
+      <div class="num">SYSTEM 05</div>
+      <h3>Rock Formations</h3>
+      <p>A badlands sculpture field: hoodoo clusters under caprock, a fin blade, buttes and a chockstone slot on a rolling plateau cut only by a dry wash.</p>
+      <div class="chips"><span class="chip">Hoodoo clusters</span><span class="chip">Fin blade</span><span class="chip">Buttes</span><span class="chip">Dry wash</span></div>
+      <div class="open">Open the Formations demo →</div>
+    </a>
   </div>
 
-  <button class="btn primary" id="rebuildBtn">⟳ Rebuild world</button>
-  <div class="btnrow">
-    <button class="btn" id="exportBtn">↓ Export rock OBJ</button>
-    <button class="btn" id="exportIceBtn">↓ Export ice OBJ</button>
+  <h2>RUNNING &amp; CODE</h2>
+  <div class="foot">
+    <p><b>Serve this folder</b> (the demos use ES modules — double-clicking the files won't work):<br>
+    <code>python3 -m http.server 8000 --bind 0.0.0.0</code> then open <code>http://localhost:8000</code>. No build step, no <code>npm install</code> — Three.js is vendored.</p>
+    <p><b>Engine:</b> <code>src/sdf.js</code> (field toolkit) · <code>src/terrain.js</code> (<code>composeWorld(cfg)</code> — the parameterized composer) · <code>src/mesher.js</code> (sampling, Surface Nets, OBJ export) · <code>src/viewer.js</code> (shared viewer + cameras).</p>
+    <p><b>Systems:</b> <code>src/systems/canyon.js · cave.js · arch.js · ice.js · formations.js</code> — each exports its recipe, layout, sliders and camera views. To add a sixth system: copy one recipe + one page folder.</p>
+    <p><b>Tests:</b> <code>node test/sdf.test.mjs</code> — SDF primitives, per-system structure (voids/solids), mesher.</p>
+    <p><b>Reuse:</b> <code>world.field(x,y,z) &lt; 0</code> means solid rock — usable directly as collision/gameplay queries in your own code. Each demo can export its mesh as OBJ.</p>
   </div>
-
-  <div id="stats">Building…</div>
-</aside>
-
-<details id="how" class="glass">
-  <summary>HOW THE FIELD IS BUILT</summary>
-  <ol>
-    <li><b>Plateau</b> heightfield (terraced mesas, apron)</li>
-    <li><span class="minus">− minus</span> <b>gorge spline</b> — river channel carved south</li>
-    <li><span class="minus">− minus</span> <b>slot tributary</b> spline from the west</li>
-    <li><span class="minus">− minus</span> <b>cave tube + chambers</b> inside the east wall</li>
-    <li><span class="minus">− minus</span> <b>trails</b> — rim path + cliff switchbacks</li>
-    <li><span class="plus">+ plus</span> <b>arch spline</b> (thick feet, thin crown), <b>bridge deck</b></li>
-    <li><span class="plus">+ plus</span> hoodoos, fin, chockstones, talus + boulder <b>arrays</b></li>
-    <li><span class="plus">+ plus</span> stalactites / columns; ice is a second field</li>
-    <li><b>∩ continent</b> domain box → watertight mesh (Surface Nets)</li>
-  </ol>
-</details>
-
-<nav id="tours" class="glass">
-  <button data-view="hero" class="active">Hero vista</button>
-  <button data-view="floor">Canyon floor</button>
-  <button data-view="bridge">Across the bridge</button>
-  <button data-view="caveMouth">Cave mouth</button>
-  <button data-view="insideCave">Inside the cave</button>
-  <button data-view="aerial">Aerial</button>
-</nav>
-
-<div id="progress" class="glass">
-  <div style="font-weight:800;letter-spacing:.12em;font-size:13px">CARVING ROCK FROM THE FIELD…</div>
-  <div class="bar"><div id="progressBar"></div></div>
-  <div id="progressText">Starting</div>
 </div>
-
-<script type="importmap">
-{ "imports": {
-  "three": "./vendor/three.module.min.js",
-  "three/addons/": "./vendor/addons/"
-} }
-</script>
-<script type="module" src="./src/main.js"></script>
 </body>
 </html>

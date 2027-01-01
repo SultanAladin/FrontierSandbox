@@ -1,28 +1,18 @@
 /**
- * builders.js — compose a whole rock landscape out of SDF booleans.
+ * terrain.js — the shared SDF landscape engine.
  *
- * The recipe (same shape as a CSG / node-graph terrain editor, order matters):
+ * One parameterized composer (`composeWorld`) turns a layout spec into a
+ * complete signed-distance landscape: plateau massif, spline-carved gorge
+ * and slot tributary, cave tube + chambers (+ optional entrance shaft),
+ * rim/switchback trails, arch & bridge spans, hoodoo/fin/butte arrays,
+ * talus, boulders, speleothems and a separate ice field. EVERY placement is
+ * derived from the channel splines and the plateau height function.
  *
- *     field = plateau heightfield                      (base massif + apron)
- *     field = field  −  canyon spline tool             (smooth subtraction)
- *     field = field  −  tributary slot tool            (smooth subtraction)
- *     field = field  −  cave tube + chambers tool      (smooth subtraction)
- *     field = field  −  trail / switchback capsules    (smooth subtraction)
- *     field = field  +  arch spline rocks              (smooth union)
- *     field = field  +  bridge deck + parapets         (smooth union)
- *     field = field  +  hoodoos, fin, chockstones      (smooth union, arrays)
- *     field = field  +  talus cones + boulder scatter  (smooth union, arrays)
- *     field = field  +  stalactites / stalagmites      (smooth union, arrays)
- *     field = field  ∩  domain box                     (watertight diorama)
- *
- * Every formation from the older low-poly `formations.ts` (arch, hoodoo, fin,
- * chockstone, tunnel portal, flyover) is rebuilt here, but as MERGED SOLID:
- * the rocks along each spline are unioned into the field itself, so there are
- * no seams, no floating chunks and the caves are true voids you can fly into.
- *
- * All placements are derived from the canyon spline (sampleAtZ) and the
- * plateau height function, never hard-coded guesses — change the river spline
- * or a seed and the arch feet, cave mouth, trails and talus still land right.
+ * The five systems in src/systems/ (canyon, cave, arch-bridge, ice,
+ * formations) are separate recipes feeding different layouts into this one
+ * engine — different spline paths, plateau heights, feature sets and
+ * proportions, each with its own demo page. Field convention: negative =
+ * inside solid rock, positive = air, 0 = surface. Meshing: mesher.js.
  */
 import {
   catmullRom, clamp, distToPolylineXZ, fbm3, lerp, makeRng, nearestSampleByZ,
@@ -32,32 +22,6 @@ import {
 
 export const DOMAIN = { min: [-46, -8, -58], max: [46, 40, 58] };
 
-export const PRESETS = {
-  showcase: {
-    label: "Showcase — The Long Gorge",
-    desc: "Canyon + arch + bridge + caves + ice in one valley",
-    opts: { climate: "mixed", snowline: 29, cave: true, arch: true, bridge: true, ice: true, hoodoos: true, caveScale: 1, canyonWidthScale: 1 },
-    camera: "hero",
-  },
-  canyon: {
-    label: "Canyon & Gorge",
-    desc: "Desert strata, slot tributary, arch and rock bridge",
-    opts: { climate: "desert", snowline: 40, cave: true, arch: true, bridge: true, ice: false, hoodoos: true, caveScale: 0.9, canyonWidthScale: 1 },
-    camera: "hero",
-  },
-  cave: {
-    label: "Cave System",
-    desc: "Walkable cave tube, chambers, columns and switchback path",
-    opts: { climate: "mixed", snowline: 31, cave: true, arch: true, bridge: true, ice: true, hoodoos: true, caveScale: 1.3, canyonWidthScale: 1.05 },
-    camera: "cave",
-  },
-  ice: {
-    label: "Ice Gorge",
-    desc: "Frozen falls, ice bridge, icicles under arch and bridge",
-    opts: { climate: "ice", snowline: 19, cave: true, arch: true, bridge: true, ice: true, hoodoos: true, caveScale: 1, canyonWidthScale: 0.92 },
-    camera: "hero",
-  },
-};
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -204,67 +168,87 @@ class Channel {
 // World construction
 // ---------------------------------------------------------------------------
 
-export function createWorld(optsIn = {}) {
+export function composeWorld(cfgIn = {}) {
+  const DEF_PLATEAU = { height: 25.5, bench: 3.4, benchAmt: 0.36, hillsAmp: 7, edgeLobe: 12, apronBase: -2.5 };
+  const DEF_GORGE = {
+    pts: [[-6, 7, -60], [4, 5.5, -40], [-10, 4.6, -22], [2, 3.8, -4], [8, 2.8, 14], [-4, 1.8, 32], [2, 0.6, 60]],
+    widthKeys: [[0, 9.5], [0.16, 7], [0.3, 5.2], [0.45, 7.5], [0.62, 10.5], [0.78, 7.5], [1, 12]],
+  };
+  const DEF_TRIB = { junctionZ: -24, pts: [[-48, 6.5, -31], [-32, 10, -28], [-19, 7.2, -25.5]], widthKeys: [[0, 2.2], [0.6, 3.2], [1, 5.5]] };
+  const cfg = {
+    plateau: { ...DEF_PLATEAU, ...(cfgIn.plateau || {}) },
+    gorge: { ...DEF_GORGE, ...(cfgIn.gorge || {}) },
+    trib: cfgIn.trib === undefined ? DEF_TRIB : cfgIn.trib,
+    cave: cfgIn.cave || null, arch: cfgIn.arch || null, bridge: cfgIn.bridge || null, ice: cfgIn.ice || null,
+    trails: { rim: false, rimSide: -1, switchback: false, ...(cfgIn.trails || {}) },
+    hoodoos: cfgIn.hoodoos || null, fin: cfgIn.fin || null, chockstones: cfgIn.chockstones || null,
+    buttes: cfgIn.buttes || [], talus: cfgIn.talus ?? 12, river: cfgIn.river !== false,
+  };
   const opts = {
     seed: 7, erosion: 0.75, strata: 1, snowline: 29, climate: "mixed",
-    canyonWidthScale: 1, caveScale: 1, cave: true, arch: true, bridge: true,
-    ice: true, hoodoos: true, boulderDensity: 1,
-    ...optsIn,
+    canyonWidthScale: 1, caveScale: 1, boulderDensity: 1,
+    cave: !!cfg.cave, arch: !!cfg.arch, bridge: !!cfg.bridge, ice: !!cfg.ice, hoodoos: !!cfg.hoodoos,
+    ...(cfgIn.opts || {}),
   };
   const rng = makeRng("frontier-sdf-" + opts.seed);
   const phase = rng.range(0, 100), phase2 = rng.range(0, 100);
 
   // ---- plateau height (base massif) --------------------------------------
   function plateauHeight(x, z) {
+    const P = cfg.plateau;
     const edge = Math.min(46 - Math.abs(x), 58 - Math.abs(z));
     // perturb the edge distance so the plateau outline has lobes/bays
-    const edgeN = edge + (fbm3(x * 0.025 + phase2, 7.7, z * 0.025 + phase, 3) - 0.5) * 12;
+    const edgeN = edge + (fbm3(x * 0.025 + phase2, 7.7, z * 0.025 + phase, 3) - 0.5) * P.edgeLobe;
     const fall = smoothstep(0, 20, edgeN);
-    const hills = (fbm3(x * 0.018 + phase, 3.7, z * 0.018 + phase2, 4) - 0.5) * 7;
-    let mesa = 25.5 + hills;
-    mesa = lerp(mesa, Math.round(mesa / 3.4) * 3.4, 0.36);      // sedimentary benches
-    const apron = -2.5 + hills * 0.3 + (noise3(x * 0.05, 9.1, z * 0.05) - 0.5) * 2;
+    const hills = (fbm3(x * 0.018 + phase, 3.7, z * 0.018 + phase2, 4) - 0.5) * P.hillsAmp;
+    let mesa = P.height + hills;
+    mesa = lerp(mesa, Math.round(mesa / P.bench) * P.bench, P.benchAmt);      // sedimentary benches
+    const apron = P.apronBase + hills * 0.3 + (noise3(x * 0.05, 9.1, z * 0.05) - 0.5) * 2;
     return lerp(apron, mesa, fall);
   }
 
   // ---- channels ------------------------------------------------------------
-  const mainChannel = new Channel("gorge", [
-    [-6, 7, -60], [4, 5.5, -40], [-10, 4.6, -22], [2, 3.8, -4],
-    [8, 2.8, 14], [-4, 1.8, 32], [2, 0.6, 60],
-  ], [[0, 9.5], [0.16, 7], [0.3, 5.2], [0.45, 7.5], [0.62, 10.5], [0.78, 7.5], [1, 12]],
-    { samplesPerSeg: 12, widthScale: opts.canyonWidthScale, phase });
+  const mainChannel = new Channel("gorge", cfg.gorge.pts, cfg.gorge.widthKeys,
+    { samplesPerSeg: 12, widthScale: opts.canyonWidthScale, phase, topY: cfg.gorge.topY || 36 });
 
-  const junc = mainChannel.sampleAtZ(-24);
-  const tribChannel = new Channel("slot", [
-    [-48, 6.5, -31], [-32, 10, -28], [-19, 7.2, -25.5], [junc.x - 1, junc.floorY, -24],
-  ], [[0, 2.2], [0.6, 3.2], [1, 5.5]], { samplesPerSeg: 9, phase: phase2 });
+  let tribChannel = null;
+  if (cfg.trib) {
+    const junc = mainChannel.sampleAtZ(cfg.trib.junctionZ);
+    const tpts = [...cfg.trib.pts, [junc.x - 1, junc.floorY, cfg.trib.junctionZ]];
+    tribChannel = new Channel("slot", tpts, cfg.trib.widthKeys || DEF_TRIB.widthKeys, { samplesPerSeg: 9, phase: phase2 });
+  }
 
   // ---- cave system ---------------------------------------------------------
-  const MOUTH_Z = -2;
+  const MOUTH_Z = cfg.cave ? cfg.cave.mouthZ : -2;
+  const caveSide = cfg.cave ? (cfg.cave.side || 1) : 1;
   const cs = mainChannel.sampleAtZ(MOUTH_Z);
-  const mouth = [cs.x + cs.width - 1.0, cs.floorY + 2.7, MOUTH_Z];
+  const mouth = [cs.x + caveSide * (cs.width - 1.0), cs.floorY + 2.7, MOUTH_Z];
   const csOpt = opts.caveScale;
-  const cavePts = [
-    [mouth[0] - 3.5, mouth[1] + 0.3, mouth[2] + 1.5],
-    [...mouth],
-    [mouth[0] + 5, mouth[1] - 0.5, mouth[2] - 3.5],
-    [mouth[0] + 8.5, mouth[1] - 1.2, mouth[2] - 8.5],
-    [mouth[0] + 12, mouth[1] - 1.6, mouth[2] - 9.5],   // chamber A centre
-    [mouth[0] + 14.5, mouth[1] - 2.2, mouth[2] - 3],
-    [mouth[0] + 16.5, mouth[1] - 2.6, mouth[2] + 3.5],   // chamber B centre
-    [mouth[0] + 15, mouth[1] - 3.1, mouth[2] + 9],
-  ];
-  const caveRadiusKeys = [[0, 2.2], [0.15, 3.0], [0.3, 2.5], [0.55, 3.4], [0.62, 4.4], [0.78, 3.0], [0.9, 4.2], [1, 2.6]];
+  const DEF_CAVE_REL = [[-3.5, 0.3, 1.5], [0, 0, 0], [5, -0.5, -3.5], [8.5, -1.2, -8.5],
+    [12, -1.6, -9.5], [14.5, -2.2, -3], [16.5, -2.6, 3.5], [15, -3.1, 9]];
+  const cavePts = cfg.cave
+    ? (cfg.cave.relPts || DEF_CAVE_REL).map((r) => [mouth[0] + caveSide * r[0], mouth[1] + r[1], mouth[2] + r[2]])
+    : [[...mouth]];
+  const caveRadiusKeys = (cfg.cave && cfg.cave.radiusKeys) ||
+    [[0, 2.2], [0.15, 3.0], [0.3, 2.5], [0.55, 3.4], [0.62, 4.4], [0.78, 3.0], [0.9, 4.2], [1, 2.6]];
   const caveRadiusAt = (t) => profileAt(caveRadiusKeys, t) * csOpt;
-  const caveSamples = opts.cave ? catmullRom(cavePts, 6) : [];
-  const chamberA = cavePts[4], chamberB = cavePts[6];
-  const caveBox = opts.cave ? aabbAround(cavePts, 9) : null;
-  const branchPts = [
-    [...chamberA],
-    [chamberA[0] + 3, chamberA[1] - 3.5, chamberA[2] - 6],
-    [chamberA[0] + 2, chamberA[1] - 6, chamberA[2] - 11],
+  const caveSamples = cfg.cave ? catmullRom(cavePts, 6) : [];
+  const chamberSpecs = (cfg.cave && cfg.cave.chambers) || [
+    { rel: [12, -1.6, -9.5], r: [4.6, 3.4, 4.6] },
+    { rel: [16.5, -2.6, 3.5], r: [5.2, 3.8, 5.2] },
   ];
-  const branchSamples = opts.cave ? catmullRom(branchPts, 6) : [];
+  const chamberElls = chamberSpecs.map((c) => ({
+    c: [mouth[0] + caveSide * c.rel[0], mouth[1] + c.rel[1], mouth[2] + c.rel[2]],
+    r: c.r,
+  }));
+  const chamberA = chamberElls[0].c, chamberB = chamberElls[chamberElls.length - 1].c;
+  const caveBox = cfg.cave ? aabbAround([...cavePts, ...chamberElls.map((c) => c.c)], 9) : null;
+  if (cfg.cave && cfg.cave.shaft && caveBox)
+    caveBox.mx[1] = Math.max(caveBox.mx[1], plateauHeight(chamberB[0], chamberB[2]) + 6);
+  const DEF_BRANCH_REL = [[0, 0, 0], [3, -3.5, -6], [2, -6, -11]];
+  const branchRel = (cfg.cave && cfg.cave.branch) || DEF_BRANCH_REL;
+  const branchPts = branchRel.map((r) => [chamberA[0] + caveSide * r[0], chamberA[1] + r[1], chamberA[2] + r[2]]);
+  const branchSamples = cfg.cave ? catmullRom(branchPts, 6) : [];
 
   function caveTool(x, y, z) {
     let d = Infinity;
@@ -272,9 +256,14 @@ export function createWorld(optsIn = {}) {
       const a = caveSamples[i], b = caveSamples[i + 1];
       d = Math.min(d, sdCapsule(x, y, z, a[0], a[1], a[2], caveRadiusAt(a[3]), b[0], b[1], b[2], caveRadiusAt(b[3])));
     }
-    d = Math.min(d, sdEllipsoid(x, y, z, chamberA[0], chamberA[1], chamberA[2], 4.6 * csOpt, 3.4 * csOpt, 4.6 * csOpt));
-    d = Math.min(d, sdEllipsoid(x, y, z, chamberB[0], chamberB[1], chamberB[2], 5.2 * csOpt, 3.8 * csOpt, 5.2 * csOpt));
-    d = Math.min(d, sdEllipsoid(x, y, z, mouth[0] - 0.5, mouth[1] + 0.3, mouth[2], 3.2 * csOpt, 3.6 * csOpt, 3.0 * csOpt));
+    for (const ch of chamberElls)
+      d = Math.min(d, sdEllipsoid(x, y, z, ch.c[0], ch.c[1], ch.c[2], ch.r[0] * csOpt, ch.r[1] * csOpt, ch.r[2] * csOpt));
+    d = Math.min(d, sdEllipsoid(x, y, z, mouth[0] - caveSide * 0.5, mouth[1] + 0.3, mouth[2], 3.2 * csOpt, 3.6 * csOpt, 3.0 * csOpt));
+    if (cfg.cave && cfg.cave.shaft) { // vertical entrance shaft: plateau surface -> last chamber
+      const sp = chamberB;
+      d = Math.min(d, sdCapsule(x, y, z, sp[0], sp[1] + 1, sp[2], 1.7 * csOpt,
+        sp[0], plateauHeight(sp[0], sp[2]) + 2.5, sp[2], 1.9 * csOpt));
+    }
     for (let i = 0; i < branchSamples.length - 1; i++) {
       const a = branchSamples[i], b = branchSamples[i + 1];
       const r0 = lerp(1.1, 0.5, a[3]) * csOpt, r1 = lerp(1.1, 0.5, b[3]) * csOpt;
@@ -285,19 +274,23 @@ export function createWorld(optsIn = {}) {
 
   // ---- trails --------------------------------------------------------------
   const rimPts = [];
-  for (let z = -44; z <= 44; z += 8) {
-    const s = mainChannel.sampleAtZ(z);
-    const x = s.x - s.width - 4.5;
-    rimPts.push([x, plateauHeight(x, z) + 0.65, z]);
+  if (cfg.trails.rim) {
+    const rs = cfg.trails.rimSide || -1;
+    for (let z = -44; z <= 44; z += 8) {
+      const s = mainChannel.sampleAtZ(z);
+      const x = s.x + rs * (s.width + 4.5);
+      rimPts.push([x, plateauHeight(x, z) + 0.65, z]);
+    }
   }
-  const rimSamples = catmullRom(rimPts, 4);
-  const rimBox = aabbAround(rimPts, 3.5);
+  const rimSamples = rimPts.length ? catmullRom(rimPts, 4) : [];
+  const rimBox = rimPts.length ? aabbAround(rimPts, 3.5) : { mn: [1e9, 1e9, 1e9], mx: [-1e9, -1e9, -1e9] };
 
   let switchSamples = [], switchBox = null, switchPts = [];
-  if (opts.cave) {
+  const hasSwitch = !!(cfg.cave && cfg.trails.switchback);
+  if (hasSwitch) {
     const topZ = MOUTH_Z + 16;
     const topS = mainChannel.sampleAtZ(topZ);
-    const rimX = topS.x + topS.width + 5;
+    const rimX = topS.x + caveSide * (topS.width + 5);
     const topY = plateauHeight(rimX, topZ) + 0.8;
     switchPts.push([rimX, topY, topZ]);
     for (let i = 1; i <= 6; i++) {
@@ -305,10 +298,10 @@ export function createWorld(optsIn = {}) {
       const y = lerp(topY, mouth[1] + 0.4, t);
       const z = lerp(topZ, MOUTH_Z + 1.5, t) + (i % 2 ? -3.2 : 3.2);
       // centreline rides ~on the true wall face so the capsule carves a bench
-      const x = mainChannel.wallPointAt(y, z, 1) + 0.25 + (i % 2 ? 0.3 : -0.35);
+      const x = mainChannel.wallPointAt(y, z, caveSide) + caveSide * (0.25 + (i % 2 ? 0.3 : -0.35));
       switchPts.push([x, y, z]);
     }
-    switchPts.push([mouth[0] - 2.2, mouth[1] - 0.6, mouth[2] + 0.6]);
+    switchPts.push([mouth[0] - caveSide * 2.2, mouth[1] - 0.6, mouth[2] + 0.6]);
     switchSamples = catmullRom(switchPts, 6);
     switchBox = aabbAround(switchPts, 3.5);
   }
@@ -331,42 +324,48 @@ export function createWorld(optsIn = {}) {
     if (isCap) caps.push({ x: cx, y: cy, z: cz, br: br * 0.95 });
   };
 
-  // -- natural arch (spline of spheres: thick feet, thin crown — like the old
+  // -- natural arches (splines of spheres: thick feet, thin crown — the old
   //    formations.ts arch profile, but unioned solid instead of instanced) --
   let archSamples = [], archBox = null, archCrownY = 0;
-  if (opts.arch) {
-    const az = -20, s = mainChannel.sampleAtZ(az);
-    const halfW = s.width + 2.8;
-    const yL = plateauHeight(s.x - halfW, az) - 2.2;
-    const yR = plateauHeight(s.x + halfW, az) - 2.2;
-    const H = 8.5, N = 30;
-    for (let i = 0; i <= N; i++) {
-      const t = i / N;
-      const c = -Math.cos(Math.PI * t);
-      const along = Math.sign(c) * Math.pow(Math.abs(c), 0.6) * halfW;
-      const crown = Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.62);
-      archSamples.push({
-        x: s.x + along, y: lerp(yL, yR, t) + crown * H,
-        z: az + Math.sin(t * Math.PI * 2) * 0.7 + (t - 0.5) * 1.5,
-        r: 3.1 - 1.65 * Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.75) + rng.range(-0.12, 0.12),
-        t,
-      });
+  const archList = []; // { samples, box, crownY }
+  if (cfg.arch) {
+    const specs = Array.isArray(cfg.arch) ? cfg.arch : [cfg.arch];
+    for (const spec of specs) {
+      const az = spec.z, s = mainChannel.sampleAtZ(az);
+      const halfW = s.width + (spec.footPad ?? 2.8);
+      const yL = plateauHeight(s.x - halfW, az) - 2.2;
+      const yR = plateauHeight(s.x + halfW, az) - 2.2;
+      const H = spec.H || 8.5, N = 30;
+      const samples = [];
+      for (let i = 0; i <= N; i++) {
+        const t = i / N;
+        const c = -Math.cos(Math.PI * t);
+        const along = Math.sign(c) * Math.pow(Math.abs(c), 0.6) * halfW;
+        const crown = Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.62);
+        samples.push({
+          x: s.x + along, y: lerp(yL, yR, t) + crown * H,
+          z: az + Math.sin(t * Math.PI * 2) * 0.7 + (t - 0.5) * 1.5,
+          r: 3.1 - 1.65 * Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.75) + rng.range(-0.12, 0.12),
+          t,
+        });
+      }
+      const box = aabbAround(samples.map((a) => [a.x, a.y, a.z]), 7);
+      archList.push({ samples, box, crownY: samples[Math.floor(N / 2)].y });
+      for (const t of [0.38, 0.5, 0.62]) {
+        const a = samples[Math.round(t * N)];
+        addEll(a.x, a.y + a.r * 0.95, a.z, 2.6, 0.8, 2.1, rng.range(0, 3), 0.6, true);
+      }
+      for (const end of [samples[0], samples[N]]) {
+        addEll(end.x, end.y + 1.4, end.z, 3.2, 3.0, 3.2, rng.range(0, 3), 0.9);
+      }
     }
-    archCrownY = archSamples[Math.floor(N / 2)].y;
-    archBox = aabbAround(archSamples.map((a) => [a.x, a.y, a.z]), 7);
-    for (const t of [0.38, 0.5, 0.62]) {
-      const a = archSamples[Math.round(t * N)];
-      addEll(a.x, a.y + a.r * 0.95, a.z, 2.6, 0.8, 2.1, rng.range(0, 3), 0.6, true);
-    }
-    for (const end of [archSamples[0], archSamples[N]]) {
-      addEll(end.x, end.y + 1.4, end.z, 3.2, 3.0, 3.2, rng.range(0, 3), 0.9);
-    }
+    archSamples = archList[0].samples; archBox = archList[0].box; archCrownY = archList[0].crownY;
   }
 
   // -- rock bridge / overpass (deck of flattened slabs + parapet boulders) --
   let bridgeSamples = [], bridgeBox = null;
-  if (opts.bridge) {
-    const bz = 18, s = mainChannel.sampleAtZ(bz);
+  if (cfg.bridge) {
+    const bz = cfg.bridge.z ?? 18, s = mainChannel.sampleAtZ(bz);
     const xL = s.x - s.width - 4.5, xR = s.x + s.width + 4.5;
     const yL = plateauHeight(xL, bz) - 0.6, yR = plateauHeight(xR, bz) - 0.6;
     const N = 16;
@@ -412,21 +411,17 @@ export function createWorld(optsIn = {}) {
     }
   }
   const TAU_ = Math.PI * 2;
-  if (opts.hoodoos) {
-    hoodoo(-27, -16, 10.5, 2.6); hoodoo(-23.5, -10, 7, 1.9); hoodoo(-30, -9, 6, 1.6);
-    hoodoo(-24, -21, 8.5, 2.2); hoodoo(-31, -19, 5, 1.4);
-    hoodoo(27, 27, 9, 2.4); hoodoo(31, 33, 6.5, 1.8);
-    hoodoo(-28, 26, 7.5, 2.0);
-  }
+  if (cfg.hoodoos) for (const [hx, hz, hH, hR] of cfg.hoodoos) hoodoo(hx, hz, hH, hR);
 
   // -- fin / blade of rock ----------------------------------------------------
   let finTop = null;
-  {
+  if (cfg.fin) {
+    const F = cfg.fin;
     const finPts = [];
     for (let i = 0; i <= 9; i++) {
       const t = i / 9;
-      const z = lerp(-2, 14, t), x = -24 + Math.sin(t * 5.2) * 1.6;
-      const h = 7.5 * Math.pow(Math.max(0.05, Math.sin(Math.PI * (0.12 + 0.76 * t))), 1.3);
+      const z = lerp(F.from[1], F.to[1], t), x = lerp(F.from[0], F.to[0], t) + Math.sin(t * 5.2) * (F.sway ?? 1.6);
+      const h = (F.H || 7.5) * Math.pow(Math.max(0.05, Math.sin(Math.PI * (0.12 + 0.76 * t))), 1.3);
       finPts.push([x, plateauHeight(x, z), z, h]);
     }
     for (const [x, by, z, h] of finPts)
@@ -436,9 +431,10 @@ export function createWorld(optsIn = {}) {
 
   // -- chockstones wedged across the slot tributary --------------------------
   let chockPt = null;
-  {
-    const s = tribChannel.sampleAtZ(-27);
-    const a = tribChannel.sampleAtZ(-28), b = tribChannel.sampleAtZ(-26);
+  if (cfg.chockstones && tribChannel) {
+    const cz = cfg.chockstones.z ?? -27;
+    const s = tribChannel.sampleAtZ(cz);
+    const a = tribChannel.sampleAtZ(cz - 1), b = tribChannel.sampleAtZ(cz + 1);
     const rotY = Math.atan2(b.x - a.x, b.z - a.z);
     addEll(s.x, s.floorY + 4.1, s.z, s.width + 1.3, 1.7, 2.3, rotY, 0.8);
     addEll(s.x + 0.8, s.floorY + 6.1, s.z + 1.2, s.width * 0.8, 1.3, 1.8, rotY + 0.4, 0.8);
@@ -446,7 +442,7 @@ export function createWorld(optsIn = {}) {
   }
 
   // -- buttes standing on the plateau -----------------------------------------
-  for (const [bx, bz, R, Hh] of [[-33, 36, 7.5, 7], [32, -40, 8, 7.5], [35, 34, 6, 5.5]]) {
+  for (const [bx, bz, R, Hh] of (cfg.buttes || [])) {
     const baseY = plateauHeight(bx, bz) - 1;
     const layers = 3;
     for (let i = 0; i < layers; i++) {
@@ -458,12 +454,13 @@ export function createWorld(optsIn = {}) {
   }
 
   // -- cave brow / lintel rock over the mouth ---------------------------------
-  if (opts.cave)
-    addEll(mouth[0] + 0.9, mouth[1] + 3.7 * csOpt, mouth[2], 2.6 * csOpt, 0.95, 2.8 * csOpt, 0.3, 0.8);
+  if (cfg.cave)
+    addEll(mouth[0] + caveSide * 0.9, mouth[1] + 3.7 * csOpt, mouth[2], 2.6 * csOpt, 0.95, 2.8 * csOpt, 0.3, 0.8);
 
   // -- talus cones at cliff bases ----------------------------------------------
-  for (let i = 0; i < 12; i++) {
-    const z = -46 + i * 8 + rng.range(-2, 2);
+  const talusN = cfg.talus ?? 0;
+  for (let i = 0; i < talusN; i++) {
+    const z = -46 + i * (88 / Math.max(talusN - 1, 1)) + rng.range(-2, 2);
     const s = mainChannel.sampleAtZ(z);
     const side = i % 2 ? 1 : -1;
     const a = mainChannel.sampleAtZ(z - 2), b = mainChannel.sampleAtZ(z + 2);
@@ -554,17 +551,17 @@ export function createWorld(optsIn = {}) {
   }
   let frozenFallPt = null, iceBridgePt = null;
   if (opts.ice) {
-    if (opts.arch) for (let i = 1; i < archSamples.length - 1; i += 1) {
-      const a = archSamples[i];
+    if (cfg.arch && cfg.ice.archIcicles !== false) for (const A of archList) for (let i = 1; i < A.samples.length - 1; i += 1) {
+      const a = A.samples[i];
       addIcicle([a.x + rng.range(-0.8, 0.8), a.y - a.r * 0.45, a.z + rng.range(-0.5, 0.5)],
         (1.3 + rng.next() * 2.0) * (0.55 + 0.75 * Math.sin(Math.PI * a.t)), rng.range(0.30, 0.52));
     }
-    if (opts.bridge) for (let i = 1; i < bridgeSamples.length - 1; i += 1) {
+    if (opts.bridge && cfg.ice.bridgeIcicles !== false) for (let i = 1; i < bridgeSamples.length - 1; i += 1) {
       const b = bridgeSamples[i];
       addIcicle([b.x + rng.range(-1, 1), b.y - 0.85, b.z + rng.range(-1.6, 1.6)],
         rng.range(1.0, 2.6), rng.range(0.28, 0.46));
     }
-    if (opts.cave) {
+    if (opts.cave && cfg.ice.cave !== false) {
       for (let i = 0; i <= 8; i++) {
         const a = (i / 8) * Math.PI;
         if (Math.sin(a) < 0.62) continue;
@@ -587,28 +584,30 @@ export function createWorld(optsIn = {}) {
         rx: 3.4 * csOpt, ry: 0.5, rz: 3.4 * csOpt, rotY: 0.4, bx: chamberB[0], bz: chamberB[2], br: 3.8 * csOpt,
       });
     }
-    // frozen waterfall sheet on the east wall
-    {
-      const s = mainChannel.sampleAtZ(-32);
-      const wallX = mainChannel.wallPointAt(12, s.z, 1);
-      const topY = 19, botY = s.floorY + 1;
-      const steps = 6;
+    // frozen waterfall sheet hugging the gorge wall
+    if (cfg.ice.frozenFall) {
+      const FF = cfg.ice.frozenFall;
+      const fSide = FF.side || 1;
+      const s = mainChannel.sampleAtZ(FF.z ?? -32);
+      const topY = FF.topY || 19, botY = s.floorY + 1;
+      const wallX = mainChannel.wallPointAt(topY - 4, s.z, fSide);
+      const steps = 8;
       for (let i = 0; i < steps; i++) {
         const y = lerp(topY, botY, (i + 0.5) / steps);
-        const wx = mainChannel.wallPointAt(y, s.z, 1);
+        const wx = mainChannel.wallPointAt(y, s.z, fSide);
         iceItems.push({
-          kind: "ell", cx: wx - 0.35, cy: y, cz: s.z + rng.range(-0.3, 0.3),
-          rx: 0.8, ry: (topY - botY) / steps * 0.62, rz: 3.0, rotY: 0,
+          kind: "ell", cx: wx - fSide * 0.2, cy: y, cz: s.z + rng.range(-0.3, 0.3),
+          rx: 0.55, ry: (topY - botY) / steps * 0.78, rz: 3.6, rotY: 0,
           bx: wx, bz: s.z, br: 3.2,
         });
       }
       for (let i = 0; i < 7; i++)
-        addIcicle([wallX - 0.7, botY + rng.range(0.5, 1.5), s.z + rng.range(-2.4, 2.4)], rng.range(1.4, 3.0), rng.range(0.30, 0.50));
-      frozenFallPt = [wallX - 1.2, (topY + botY) / 2, s.z];
+        addIcicle([wallX - fSide * 0.45, botY + rng.range(0.5, 1.5), s.z + rng.range(-2.4, 2.4)], rng.range(1.4, 3.0), rng.range(0.30, 0.50));
+      frozenFallPt = [wallX - fSide * 1.2, (topY + botY) / 2, s.z];
     }
     // ice bridge wedged across the slot tributary
-    {
-      const s = tribChannel.sampleAtT(0.62); // downstream of the chockstone (~t 0.55), where the slot is deep
+    if (cfg.ice.iceBridge && tribChannel) {
+      const s = tribChannel.sampleAtT(cfg.ice.iceBridge.t ?? 0.62); // downstream of the chockstone, where the slot is deep
       iceItems.push({
         kind: "ell", cx: s.x, cy: s.floorY + 3.5, cz: s.z,
         rx: 2.1, ry: 0.65, rz: s.width + 1.7, rotY: 0.9, bx: s.x, bz: s.z, br: s.width + 2.2,
@@ -658,18 +657,19 @@ export function createWorld(optsIn = {}) {
     let d = y - plateauHeight(x, z);
 
     d = smoothSubtract(d, mainChannel.tool(x, y, z), 1.1);
-    d = smoothSubtract(d, tribChannel.tool(x, y, z), 0.8);
+    if (tribChannel) d = smoothSubtract(d, tribChannel.tool(x, y, z), 0.8);
 
     if (opts.cave && inAABB(caveBox, x, y, z))
       d = smoothSubtract(d, caveTool(x, y, z), 0.85);
 
     if (inAABB(rimBox, x, y, z))
       d = smoothSubtract(d, trailTool(rimSamples, 1.15, x, y, z), 0.45);
-    if (opts.cave && inAABB(switchBox, x, y, z))
+    if (hasSwitch && inAABB(switchBox, x, y, z))
       d = smoothSubtract(d, trailTool(switchSamples, 1.0, x, y, z), 0.45);
 
-    if (opts.arch && inAABB(archBox, x, y, z)) {
-      for (const a of archSamples)
+    if (cfg.arch) for (const A of archList) {
+      if (!inAABB(A.box, x, y, z)) continue;
+      for (const a of A.samples)
         d = smin(d, sdSphere(x, y, z, a.x, a.y, a.z, a.r), 1.1);
     }
 
@@ -741,11 +741,11 @@ export function createWorld(optsIn = {}) {
 
     // paths: rim trail, switchback, bridge deck walkway
     let pathAmt = 0;
-    if (y > 14 && x < 5) {
+    if (rimSamples.length && y > 14) {
       const dd = distToPolylineXZ(x, z, rimSamples);
       pathAmt = Math.max(pathAmt, smoothstep(2.4, 1.1, dd));
     }
-    if (opts.cave && inAABB(switchBox, x, y, z)) {
+    if (hasSwitch && inAABB(switchBox, x, y, z)) {
       const dd = distToPolylineXZ(x, z, switchSamples);
       pathAmt = Math.max(pathAmt, smoothstep(2.0, 0.9, dd));
     }
@@ -809,6 +809,10 @@ export function createWorld(optsIn = {}) {
     const a = archSamples[Math.floor(archSamples.length / 2)];
     landmarks.arch = { p: [a.x, a.y + a.r + 0.6, a.z], label: "Natural arch — spline rocks, thick feet / thin crown" };
   }
+  if (archList.length > 1) {
+    const a2 = archList[1].samples[Math.floor(archList[1].samples.length / 2)];
+    landmarks.arch2 = { p: [a2.x, a2.y + a2.r + 0.6, a2.z], label: "Second arch — another spline-rock span downstream" };
+  }
   if (opts.bridge) {
     const a = bridgeSamples[Math.floor(bridgeSamples.length / 2)];
     landmarks.bridge = { p: [a.x, a.y + 2.2, a.z], label: "Rock bridge / overpass — deck + parapet boulders" };
@@ -816,20 +820,20 @@ export function createWorld(optsIn = {}) {
   landmarks.gorge = { p: [mid.x, mid.floorY + 9, mid.z], label: "Gorge — canyon carved by a spline subtraction" };
   if (opts.hoodoos && hoodooTops.length)
     landmarks.hoodoo = { p: hoodooTops[0], label: "Hoodoos — pinched strata under caprock" };
-  landmarks.fin = { p: finTop, label: "Fin — blade of rock along a curved spline" };
-  landmarks.slot = { p: chockPt, label: "Slot canyon + chockstones wedged across" };
+  if (finTop) landmarks.fin = { p: finTop, label: "Fin — blade of rock along a curved spline" };
+  if (chockPt) landmarks.slot = { p: chockPt, label: "Slot canyon + chockstones wedged across" };
   if (opts.cave) {
     landmarks.caveMouth = { p: [mouth[0] - 2.5, mouth[1] + 3.4 * csOpt, mouth[2]], label: "Cave mouth — tube spline subtracted from the cliff" };
-    landmarks.chamber = { p: [chamberB[0], chamberB[1] + 2.5, chamberB[2]], label: "Cave chamber — speleothems, ice pool" };
+    landmarks.chamber = { p: [chamberB[0], chamberB[1] + 2.5, chamberB[2]], label: "Cave chamber — speleothems" };
     if (stalactitePt) landmarks.stalactite = { p: stalactitePt, label: "Stalactites / stalagmites / columns" };
     landmarks.switchback = { p: switchPts[3], label: "Switchback path carved down the cliff" };
   }
   if (opts.ice && frozenFallPt) landmarks.frozenFall = { p: frozenFallPt, label: "Frozen waterfall + icicle fringe" };
   if (opts.ice && iceBridgePt) landmarks.iceBridge = { p: iceBridgePt, label: "Ice bridge over the slot" };
-  landmarks.rimTrail = { p: rimPts[5], label: "Rim trail — shallow spline carve along the plateau" };
+  if (rimPts.length > 5) landmarks.rimTrail = { p: rimPts[5], label: "Rim trail — shallow spline carve along the plateau" };
 
   const river = [];
-  for (let i = 0; i < mainChannel.samples.length; i += 3) {
+  if (cfg.river) for (let i = 0; i < mainChannel.samples.length; i += 3) {
     river.push({
       x: mainChannel.xs[i], z: mainChannel.zs[i],
       y: mainChannel.floors[i] + 0.22, w: Math.max(1.1, mainChannel.ws[i] * 0.42),
@@ -842,9 +846,9 @@ export function createWorld(optsIn = {}) {
     meta: {
       rimSamples, switchSamples, bridgeSamples: bridgeSamples.map((b) => [b.x, b.y, b.z, b.t]),
       caveSamples: caveSamples.map((s) => ({ p: [s[0], s[1], s[2]], r: caveRadiusAt(s[3]), t: s[3] })),
-      caps, icePts, river, mouth, chamberA, chamberB, archSamples, iceBox,
+      caps, icePts, river, mouth, chamberA, chamberB, chambers: chamberElls.map((c) => c.c), archSamples, archList, iceBox,
       hasIce: opts.ice && iceItems.length > 0,
     },
-    stats: { ellipsoids: ellipsoids.length, speleo: speleo.length, archRocks: archSamples.length, iceItems: iceItems.length },
+    stats: { ellipsoids: ellipsoids.length, speleo: speleo.length, archRocks: archList.reduce((n, A) => n + A.samples.length, 0), iceItems: iceItems.length },
   };
 }
