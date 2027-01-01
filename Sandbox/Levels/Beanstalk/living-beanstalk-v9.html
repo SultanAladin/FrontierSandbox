@@ -1,0 +1,1618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Living Beanstalk v9</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #a9bd96; font-family: system-ui, sans-serif; }
+  canvas { display: block; touch-action: none; }
+  #ui {
+    position: fixed; left: 12px; bottom: 12px; display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; max-width: calc(100vw - 52px); padding: 10px 14px;
+    border-radius: 12px; background: rgba(8, 24, 12, 0.75); color: #f1ffe6; font-size: 13px;
+  }
+  #ui label { display: flex; align-items: center; gap: 6px; }
+  #ui input { width: 100px; }
+  button { border: 0; border-radius: 8px; padding: 6px 12px; background: #d8efb0; color: #17300f; cursor: pointer; font-weight: 600; }
+  #error { position: fixed; left: 12px; top: 12px; right: 12px; display: none; padding: 12px; border-radius: 8px; background: #5a1010; color: #fff; white-space: pre-wrap; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="error"></div>
+<div id="ui">
+  <button id="pause">Pause</button>
+  <button id="view">View: Orbit</button>
+  <button id="restart">Restart</button>
+  <label>Main growth <input id="speed" type="range" min="0" max="12" step="0.5" value="3"></label>
+  <label>Branch growth <input id="branchSpeed" type="range" min="0" max="30" step="1" value="9"></label>
+  <label>Branch density <input id="density" type="range" min="0" max="12" step="1" value="7"></label>
+  <label>Leaves <input id="leaves" type="range" min="0" max="1.5" step="0.1" value="1"></label>
+  <label>Wind <input id="wind" type="range" min="0" max="2" step="0.1" value="1"></label>
+  <label>Racer speed <input id="drive" type="range" min="0" max="35" step="1" value="14"></label>
+  <span id="height"></span>
+</div>
+<script>
+  window.addEventListener('error', event => {
+    const box = document.getElementById('error');
+    box.style.display = 'block';
+    box.textContent = 'Error: ' + event.message + ' (line ' + event.lineno + ')';
+  });
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+// =====================================================================
+// 1. SETTINGS AND HELPERS
+// =====================================================================
+const CONFIG = {
+  sampleStep: 0.12,
+  chunkLength: 18,
+  tipLength: 11,
+  keepBelow: 210,
+  segmentLength: 64,
+  startHeight: 120,
+  stems: 4,
+  stemRadius: 2.0,
+  packRadius: 3.05,
+  roadRadius: 2.0,
+  lane: 22,
+  bridgeSpacing: 26,
+  fogColor: 0xc3cfa4
+};
+const TAU = Math.PI * 2;
+const UP = new THREE.Vector3(0, 1, 0);
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = v => { const t = clamp(v); return t * t * (3 - 2 * t); };
+const smoother = v => { const t = clamp(v); return t * t * t * (t * (t * 6 - 15) + 10); };
+const envelope = (u, edge) => smooth(u / edge) * smooth((1 - u) / edge);
+const random = seed => {
+  const s = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+};
+const noise = (x, seed) => {
+  const i = Math.floor(x);
+  const a = random(i * 13.17 + seed * 71.3);
+  const b = random((i + 1) * 13.17 + seed * 71.3);
+  return lerp(a, b, smooth(x - i)) * 2 - 1;
+};
+// =====================================================================
+// 2. RENDERER, SCENE, CAMERA, LIGHT
+// =====================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(CONFIG.fogColor, 90, 320);
+const camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.5, 900);
+camera.position.set(62, 48, 86);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 70, 0);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.3;
+controls.minDistance = 12;
+controls.maxDistance = 220;
+scene.add(new THREE.HemisphereLight(0xfff2cc, 0x243d24, 1.3));
+const sun = new THREE.DirectionalLight(0xffd58a, 3.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -55, right: 55, top: 55, bottom: -55, near: 1, far: 260 });
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.08;
+scene.add(sun, sun.target);
+const rim = new THREE.DirectionalLight(0xbfe4ff, 0.8);
+rim.position.set(-40, 10, -50);
+scene.add(rim);
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(600, 32, 20),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    vertexShader: `
+      varying vec3 dir;
+      void main() {
+        dir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec3 dir;
+      void main() {
+        float h = dir.y * 0.5 + 0.5;
+        vec3 color = mix(vec3(0.20, 0.33, 0.22), vec3(0.68, 0.75, 0.52), smoothstep(0.15, 0.52, h));
+        color = mix(color, vec3(1.0, 0.94, 0.74), smoothstep(0.52, 0.88, h));
+        float glow = pow(max(dot(dir, normalize(vec3(-0.5, 0.55, -0.65))), 0.0), 18.0);
+        color += vec3(0.7, 0.45, 0.15) * glow;
+        gl_FragColor = vec4(color, 1.0);
+      }`
+  })
+);
+scene.add(sky);
+// =====================================================================
+// 3. PAINTED TEXTURES
+// =====================================================================
+function canvasTexture(size, paint) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  paint(canvas.getContext('2d'), size);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return texture;
+}
+const barkTexture = canvasTexture(512, (ctx, w) => {
+  ctx.fillStyle = '#d2d6bc';
+  ctx.fillRect(0, 0, w, w);
+  for (let i = 0; i < 110; i++) {
+    const x = random(i) * w, y = random(i + 400) * w, r = 15 + random(i + 800) * 55;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, i % 2 ? 'rgba(60,85,30,0.28)' : 'rgba(255,255,200,0.25)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  for (let i = 0; i < 650; i++) {
+    const x = random(i + 20) * w, y = random(i + 900) * w, len = 25 + random(i + 1500) * 120;
+    ctx.strokeStyle = i % 3 ? 'rgba(40,62,18,0.3)' : 'rgba(255,255,215,0.42)';
+    ctx.lineWidth = 0.6 + random(i + 2100) * 2.4;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + noise(i, 2) * 10, y + len / 2, x, y + len);
+    ctx.stroke();
+  }
+});
+barkTexture.wrapS = barkTexture.wrapT = THREE.RepeatWrapping;
+// Painted to match the leaf shape, so veins are never distorted
+const leafTexture = canvasTexture(512, (ctx, w) => {
+  const px = x => (x + 0.5) * w;
+  const py = z => (1 - (z + 0.16) / 1.18) * w;
+  const g = ctx.createRadialGradient(px(0), py(0.35), 10, px(0), py(0.4), w * 0.6);
+  g.addColorStop(0, '#f2f8c8');
+  g.addColorStop(1, '#bccf98');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, w);
+  for (let i = 0; i < 2600; i++) {
+    ctx.fillStyle = i % 2 ? 'rgba(40,90,20,0.09)' : 'rgba(255,255,190,0.13)';
+    ctx.beginPath();
+    ctx.arc(random(i) * w, random(i + 5000) * w, 1 + random(i + 9) * 4, 0, TAU);
+    ctx.fill();
+  }
+  const vein = (x0, z0, cx, cz, x1, z1, width) => {
+    ctx.strokeStyle = 'rgba(252,255,205,0.85)';
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px(x0), py(z0));
+    ctx.quadraticCurveTo(px(cx), py(cz), px(x1), py(z1));
+    ctx.stroke();
+  };
+  vein(0, 0, 0.012, 0.5, 0, 0.98, 8);
+  for (const side of [-1, 1]) {
+    vein(0, 0.01, side * 0.2, 0, side * 0.36, 0.08, 4);
+    vein(0, 0.02, side * 0.24, 0.12, side * 0.4, 0.34, 5);
+    vein(0, 0.2, side * 0.2, 0.33, side * 0.31, 0.58, 4);
+    vein(0, 0.42, side * 0.12, 0.54, side * 0.19, 0.74, 3);
+    vein(0, 0.63, side * 0.06, 0.71, side * 0.09, 0.86, 2);
+  }
+});
+// =====================================================================
+// 4. MATERIALS
+// =====================================================================
+const windUniforms = { uTime: { value: 0 }, uWind: { value: 1 } };
+function bark(color) {
+  return new THREE.MeshStandardMaterial({
+    color, map: barkTexture, bumpMap: barkTexture, bumpScale: 1.4,
+    roughness: 0.68, vertexColors: true
+  });
+}
+function leafMaterial(color) {
+  const material = new THREE.MeshStandardMaterial({
+    color, map: leafTexture, bumpMap: leafTexture, bumpScale: 0.5,
+    roughness: 0.55, side: THREE.DoubleSide,
+    emissive: new THREE.Color(color).multiplyScalar(0.22), emissiveMap: leafTexture
+  });
+  // Wind is done on the graphics card, so thousands of leaves stay smooth
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, windUniforms);
+    shader.vertexShader = 'uniform float uTime;\nuniform float uWind;\n' +
+      shader.vertexShader.replace('#include <begin_vertex>', `
+        #include <begin_vertex>
+        #ifdef USE_INSTANCING
+          float phase = instanceMatrix[3].x * 1.3 + instanceMatrix[3].z;
+          transformed.y += sin(uTime * 2.0 + phase) * uWind * 0.07 * position.z * position.z;
+          transformed.y += sin(uTime * 3.1 + phase) * uWind * 0.025 * position.x;
+        #endif
+      `);
+  };
+  return material;
+}
+const MATERIALS = {
+  stem: [bark(0x4b7429), bark(0x5c8130), bark(0x3e6628), bark(0x55782a)],
+  road: [bark(0x8aae40), bark(0x9caf45), bark(0x70a447)],
+  branch: [bark(0x587f2d), bark(0x6d9134), bark(0x4a7230)],
+  vine: bark(0x789f34),
+  youngVine: bark(0xa3c24c),
+  tunnel: bark(0x86a63c),
+  leaves: [leafMaterial(0x4f9427), leafMaterial(0x66a82b), leafMaterial(0x86b834)],
+  youngLeaf: leafMaterial(0xb9d64e),
+  petiole: new THREE.MeshStandardMaterial({ color: 0x6f9432, roughness: 0.7 }),
+  thorn: new THREE.MeshStandardMaterial({ color: 0x8d4a2c, roughness: 0.45 }),
+  pod: new THREE.MeshStandardMaterial({ color: 0xcf9f2c, map: barkTexture, roughness: 0.45, emissive: 0x2a1a00 }),
+  flower: new THREE.MeshStandardMaterial({ color: 0xfff1d2, emissive: 0x4a3520, side: THREE.DoubleSide }),
+  pollenCore: new THREE.MeshStandardMaterial({ color: 0xf2b927, emissive: 0x6a4300 }),
+  lantern: new THREE.MeshStandardMaterial({ color: 0xffd36a, emissive: 0xffa726, emissiveIntensity: 2 }),
+  tyre: new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.9 }),
+  metal: new THREE.MeshStandardMaterial({ color: 0x8c9296, roughness: 0.35, metalness: 0.8 })
+};
+MATERIALS.tunnel.side = THREE.DoubleSide;
+// =====================================================================
+// 5. SHARED SHAPES
+// =====================================================================
+// Bean leaf: heart-shaped base, broad shoulders, long pointed tip
+function createLeafGeometry() {
+  const widths = [0.2, 0.39, 0.47, 0.48, 0.44, 0.38, 0.30, 0.21, 0.12, 0.045, 0];
+  const widthAt = t => {
+    const x = t * (widths.length - 1);
+    const i = Math.min(Math.floor(x), widths.length - 2);
+    const f = x - i;
+    const a = widths[Math.max(i - 1, 0)], b = widths[i], c = widths[i + 1];
+    const d = widths[Math.min(i + 2, widths.length - 1)];
+    return Math.max(0, 0.5 * (2 * b + (c - a) * f + (2 * a - 5 * b + 4 * c - d) * f * f
+      + (3 * b - a - 3 * c + d) * f * f * f));
+  };
+  const rows = 22, cols = 10;
+  const positions = [], uvs = [], indices = [];
+  for (let i = 0; i <= rows; i++) {
+    const t = i / rows;
+    const half = widthAt(t);
+    for (let j = 0; j <= cols; j++) {
+      const s = j / cols * 2 - 1;
+      const x = s * half;
+      const back = t < 0.3 ? 0.15 * Math.pow(Math.abs(s), 1.5) * Math.pow(1 - t / 0.3, 2) : 0;
+      const z = t - back;
+      const fold = Math.abs(x) * 0.22 - x * x * 0.25;
+      const droop = -0.2 * t * t;
+      const wave = Math.sin(t * 17) * s * s * 0.012;
+      positions.push(x, fold + droop + wave, z);
+      uvs.push(x + 0.5, (z + 0.16) / 1.18);
+    }
+  }
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) {
+      const a = i * (cols + 1) + j, b = a + cols + 1;
+      indices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+function createThornGeometry() {
+  const geometry = new THREE.ConeGeometry(0.3, 1.25, 8, 5);
+  geometry.translate(0, 0.62, 0);
+  const p = geometry.attributes.position;
+  for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) + p.getY(i) * p.getY(i) * 0.24);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+function createPodGeometry() {
+  const points = [];
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 40;
+    const beans = 0.75 + 0.25 * Math.abs(Math.sin(t * Math.PI * 4));
+    points.push(new THREE.Vector2(Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.5) * 0.65 * beans + 0.02, -t * 4.6));
+  }
+  const geometry = new THREE.LatheGeometry(points, 14);
+  const p = geometry.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    p.setX(i, p.getX(i) + Math.sin(-p.getY(i) / 4.6 * Math.PI) * 0.7);
+    p.setZ(i, p.getZ(i) * 0.65);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+const SHAPES = {
+  leaf: createLeafGeometry(),
+  thorn: createThornGeometry(),
+  pod: createPodGeometry(),
+  petiole: new THREE.CylinderGeometry(0.65, 1, 1, 6).rotateX(Math.PI / 2).translate(0, 0, 0.5),
+  petal: new THREE.SphereGeometry(0.42, 10, 8).scale(0.6, 0.18, 1).translate(0, 0, 0.4),
+  bead: new THREE.SphereGeometry(0.22, 10, 8)
+};
+const SHARED = new Set(Object.values(SHAPES));
+function addMesh(geometry, material, parent) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+// Points an object along dir while keeping its top face towards the sky
+const basis = new THREE.Matrix4();
+function orient(quaternion, dir, roll = 0) {
+  const z = dir.clone().normalize();
+  const x = UP.clone().cross(z);
+  if (x.lengthSq() < 0.001) x.set(1, 0, 0);
+  x.normalize();
+  const y = z.clone().cross(x);
+  x.applyAxisAngle(z, roll);
+  y.applyAxisAngle(z, roll);
+  basis.makeBasis(x, y, z);
+  return quaternion.setFromRotationMatrix(basis);
+}
+// =====================================================================
+// 6. MAIN STALK: FOUR STEMS PACKED AND TWISTED TOGETHER
+// =====================================================================
+function trunkCentre(y) {
+  const g = smooth(y / 25);
+  return V(
+    (6 * noise(y / 40, 1) + 2 * noise(y / 17, 2)) * g,
+    y,
+    (6 * noise(y / 45, 3) + 2 * noise(y / 19, 4)) * g
+  );
+}
+const stemTwist = y => y * 0.17 + 0.7 * noise(y / 23, 5);
+// Road layout is planned for all three roads together
+const CYCLE = ['weave', 'tunnel', 'twine', 'coil', 'weave', 'pierce'];
+const layouts = [];
+function roadLayout(index) {
+  while (layouts.length <= index) {
+    const n = layouts.length;
+    const angles = n ? layouts[n - 1].end.slice() : [0.4, 0.4 + TAU / 3, 0.4 + TAU * 2 / 3];
+    const end = angles.slice();
+    const type = CYCLE[n % CYCLE.length];
+    const roads = angles.map(angle => ({ mode: 'cruise', angle, turn: 0, level: 0 }));
+    if (type === 'weave' || type === 'twine') {
+      const a = n % 3, b = (n + 1) % 3;
+      const gap = Math.atan2(Math.sin(angles[b] - angles[a]), Math.cos(angles[b] - angles[a]));
+      const over = n % 4 < 2 ? a : b;
+      for (const [road, turn] of [[a, gap], [b, -gap]]) {
+        roads[road] = { mode: type, angle: angles[road], turn, level: road === over ? 1 : -1 };
+        if (type === 'weave') end[road] += turn;
+      }
+    } else {
+      const shift = type === 'tunnel' ? 0 : type === 'coil' ? 1 : 2;
+      roads[(Math.floor(n / 6) + shift) % 3].mode = type;
+    }
+    layouts.push({ roads, end });
+  }
+  return layouts[index];
+}
+// Radius of the ring the four stems sit on. Tight, with occasional gaps.
+function packRadius(y) {
+  const gap = Math.pow(Math.max(0, noise(y / 21, 7)), 2) * 2.4;
+  let radius = CONFIG.packRadius + gap + (1 - smooth(y / 22)) * 2.5;
+  const n = Math.max(0, Math.floor(y / CONFIG.segmentLength));
+  const u = y / CONFIG.segmentLength - n;
+  if (roadLayout(n).roads.some(r => r.mode === 'pierce')) {
+    radius = lerp(radius, 9, smooth((0.47 - Math.abs(u - 0.5)) / 0.22));
+  }
+  return radius;
+}
+// All stems share one twist and radius, so they can never cut into each other
+function stemPoint(i, y) {
+  const angle = stemTwist(y) + i * TAU / CONFIG.stems;
+  const radius = packRadius(y);
+  const p = trunkCentre(y);
+  p.x += Math.cos(angle) * radius;
+  p.z += Math.sin(angle) * radius;
+  return p;
+}
+const stemRadius = (i, y) =>
+  CONFIG.stemRadius + 0.1 * noise(y / 9, 40 + i) + (1 - smooth(y / 25)) * 0.8;
+// =====================================================================
+// 7. RACING ROADS: TWISTING, CURLING STALKS WITH ROUNDED BENDS
+// =====================================================================
+const roadSpin = h => h * TAU / 48;
+function rawRoadPoint(road, s) {
+  const L = CONFIG.segmentLength;
+  const n = Math.floor(s / L);
+  const u = s / L - n;
+  const seg = roadLayout(n).roads[road];
+  const hold = envelope(u, 0.3);
+  let angle = seg.angle;
+  let radius = CONFIG.lane + 1;
+  let lift = 0;
+  let loopForward = 0;
+  // Dips: down, then up again
+  let wave = 4.5 * Math.sin(s * TAU / 24) * smooth((s - 20) / 20);
+  if (seg.mode === 'weave') {
+    angle += seg.turn * smoother(u);
+    lift = seg.level * 6.5 * Math.pow(Math.sin(Math.PI * u), 2);
+  } else if (seg.mode === 'twine') {
+    angle += seg.turn * 0.5 * hold;
+    const spin = u * TAU * 2 + (seg.level > 0 ? 0 : Math.PI);
+    radius += Math.cos(spin) * 4.2 * hold;
+    lift = Math.sin(spin) * 4.2 * hold;
+  } else if (seg.mode === 'coil') {
+    const hug = packRadius(s + wave) + CONFIG.stemRadius + CONFIG.roadRadius + 2;
+    angle += TAU * smoother(u);
+    radius = lerp(radius, hug, hold);
+  } else if (seg.mode === 'pierce') {
+    radius *= Math.cos(TAU * smooth(u));
+    wave *= 1 - envelope(u, 0.25);
+  } else if (seg.mode === 'cruise' && s > 20 && u > 0.2 && u < 0.8) {
+    // Wide curling loop, bulging outwards so it misses the other roads
+    const q = smoother((u - 0.2) / 0.6) * TAU;
+    loopForward = Math.sin(q) * 4;
+    lift = (1 - Math.cos(q)) * 6;
+    radius += 7 * Math.pow(Math.sin(q / 2), 2) + 4.5 * Math.sin(q);
+  }
+  radius *= 0.5 + 0.5 * smooth(s / 24);
+  const y = s + wave + lift;
+  let total = angle + roadSpin(s);
+  if (seg.mode === 'pierce') {
+    // Near the centre, steer into the gap between two stems
+    const passS = (n + (u < 0.5 ? 0.33 : 0.67)) * L;
+    const quarter = TAU / 4;
+    const k = Math.round((seg.angle + roadSpin(passS) - stemTwist(passS) - quarter / 2) / quarter);
+    const gapAngle = stemTwist(s + wave) + quarter / 2 + k * quarter;
+    total = lerp(total, gapAngle, 1 - smooth((Math.abs(radius) - 9) / 9));
+  }
+  const p = trunkCentre(y);
+  p.x += Math.cos(total) * radius - Math.sin(total) * loopForward;
+  p.z += Math.sin(total) * radius + Math.cos(total) * loopForward;
+  return p;
+}
+// Averaging neighbouring points rounds off tight corners but keeps the curls
+const KERNEL = [];
+for (let k = -4; k <= 4; k++) KERNEL.push({ offset: k * 1.3, weight: Math.exp(-k * k / 8) });
+const KERNEL_SUM = KERNEL.reduce((sum, k) => sum + k.weight, 0);
+function roadPoint(road, s) {
+  const p = V();
+  for (const k of KERNEL) {
+    p.addScaledVector(rawRoadPoint(road, Math.max(0, s + k.offset)), k.weight / KERNEL_SUM);
+  }
+  return p;
+}
+// =====================================================================
+// 8. TUBES
+// =====================================================================
+function buildTube(rings, sides, radiusAt, flat = 0, ridges = 6) {
+  const positions = [], normals = [], uvs = [], colors = [], indices = [];
+  const dir = V();
+  for (const ring of rings) {
+    const radius = radiusAt(ring.s);
+    for (let j = 0; j <= sides; j++) {
+      const a = j / sides * TAU;
+      const wave = Math.cos(a * ridges + ring.s * 0.3);
+      const r = radius * (1 + 0.065 * wave);
+      dir.set(0, 0, 0).addScaledVector(ring.n, Math.cos(a)).addScaledVector(ring.b, Math.sin(a));
+      positions.push(ring.p.x + dir.x * r, ring.p.y + dir.y * r * (1 - flat), ring.p.z + dir.z * r);
+      normals.push(dir.x, dir.y, dir.z);
+      uvs.push(j / sides * 2, ring.s * 0.08);
+      const shade = 0.82 + 0.18 * wave + 0.1 * noise(ring.s * 0.6 + j, 50);
+      colors.push(shade, shade, shade * 0.93);
+    }
+  }
+  const stride = sides + 1;
+  for (let i = 0; i < rings.length - 1; i++) {
+    for (let j = 0; j < sides; j++) {
+      const a = i * stride + j, b = a + stride;
+      indices.push(a, a + 1, b, a + 1, b + 1, b);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(indices);
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+function curveRings(points) {
+  const rings = [];
+  const normal = V(1, 0, 0);
+  let s = 0;
+  points.forEach((p, i) => {
+    const t = points[Math.min(i + 1, points.length - 1)].clone()
+      .sub(points[Math.max(i - 1, 0)]).normalize();
+    if (i) s += p.distanceTo(points[i - 1]);
+    normal.addScaledVector(t, -normal.dot(t));
+    if (normal.lengthSq() < 0.0001) normal.set(0, 0, 1).addScaledVector(t, -t.z);
+    normal.normalize();
+    rings.push({ s, p, t, n: normal.clone(), b: t.clone().cross(normal) });
+  });
+  return rings;
+}
+// A finite stem that extends from its tip only. Grown parts never change size.
+class Limb {
+  constructor(points, startRadius, endRadius, material, parent, sides = 8) {
+    this.rings = curveRings(points);
+    this.total = this.rings[this.rings.length - 1].s;
+    this.r0 = startRadius;
+    this.r1 = endRadius;
+    this.sides = sides;
+    this.material = material;
+    this.parent = parent;
+    this.mesh = null;
+    this.length = -1;
+  }
+  setLength(value) {
+    const length = clamp(value, 0, this.total);
+    if (Math.abs(length - this.length) < 0.05 && length !== this.total) return;
+    if (length === this.length) return;
+    this.length = length;
+    if (length <= 0.05) {
+      if (this.mesh) this.mesh.visible = false;
+      return;
+    }
+    const used = [];
+    for (let i = 0; i < this.rings.length; i++) {
+      const ring = this.rings[i];
+      if (ring.s <= length) {
+        used.push(ring);
+      } else {
+        const prev = this.rings[i - 1];
+        const f = (length - prev.s) / (ring.s - prev.s);
+        used.push({ s: length, p: prev.p.clone().lerp(ring.p, f), t: ring.t, n: ring.n, b: ring.b });
+        break;
+      }
+    }
+    const tip = Math.min(6, this.total * 0.4);
+    const growing = length < this.total;
+    const geometry = buildTube(used, this.sides, s => {
+      const body = lerp(this.r0, this.r1, s / this.total);
+      const w = growing ? clamp(1 - (length - s) / tip) : 0;
+      return Math.max(0.03, body * (1 - 0.92 * w * w));
+    });
+    if (this.mesh) {
+      this.mesh.geometry.dispose();
+      this.mesh.geometry = geometry;
+      this.mesh.visible = true;
+    } else {
+      this.mesh = addMesh(geometry, this.material, this.parent);
+    }
+  }
+}
+// =====================================================================
+// 9. FOLIAGE (INSTANCED LEAVES WITH STALKS)
+// =====================================================================
+const dummy = new THREE.Object3D();
+const tint = new THREE.Color();
+class Foliage {
+  constructor(specs, material, parent) {
+    this.specs = specs;
+    if (!specs.length) return;
+    this.blades = new THREE.InstancedMesh(SHAPES.leaf, material, specs.length);
+    this.stalks = new THREE.InstancedMesh(SHAPES.petiole, MATERIALS.petiole, specs.length);
+    for (const mesh of [this.blades, this.stalks]) {
+      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      parent.add(mesh);
+    }
+    specs.forEach((spec, i) => {
+      const r = random(spec.seed + 3);
+      tint.setRGB(0.8 + r * 0.3, 0.85 + random(spec.seed + 4) * 0.2, 0.75 + r * 0.2);
+      this.blades.setColorAt(i, tint);
+      const flatOut = spec.dir.clone();
+      flatOut.y = 0;
+      flatOut.normalize();
+      // Stalk rises out of the stem, then the blade tips gently downwards
+      spec.joint = spec.base.clone()
+        .addScaledVector(spec.dir, spec.size * 0.4)
+        .addScaledVector(UP, spec.size * 0.22);
+      spec.bladeDir = flatOut.addScaledVector(UP, random(spec.seed + 5) * 0.65 - 0.4);
+      spec.t = -1;
+    });
+  }
+  update(length, density) {
+    if (!this.specs.length) return;
+    let changed = false;
+    this.specs.forEach((spec, i) => {
+      const t = spec.rank < density ? clamp((length - spec.at) / 7) : 0;
+      if (t === spec.t) return;
+      spec.t = t;
+      changed = true;
+      const stalkT = smooth(t * 2);
+      const toJoint = spec.joint.clone().sub(spec.base);
+      dummy.position.copy(spec.base);
+      orient(dummy.quaternion, toJoint);
+      const thick = Math.max(0.0001, spec.size * 0.035 * stalkT);
+      dummy.scale.set(thick, thick, Math.max(0.0001, toJoint.length() * stalkT));
+      dummy.updateMatrix();
+      this.stalks.setMatrixAt(i, dummy.matrix);
+      const size = spec.size * smooth(t * 1.2 - 0.2);
+      dummy.position.copy(spec.base).lerp(spec.joint, stalkT);
+      orient(dummy.quaternion, spec.bladeDir, (random(spec.seed) - 0.5) * 0.6);
+      dummy.scale.setScalar(Math.max(0.0001, size));
+      dummy.updateMatrix();
+      this.blades.setMatrixAt(i, dummy.matrix);
+    });
+    if (changed) {
+      this.blades.instanceMatrix.needsUpdate = true;
+      this.stalks.instanceMatrix.needsUpdate = true;
+    }
+  }
+}
+function leafSpec(base, dir, size, at, seed) {
+  return { base: base.clone(), dir: dir.clone().normalize(), size, at, seed, rank: random(seed + 8) * 1.45 };
+}
+// =====================================================================
+// 10. ENDLESS STRANDS: STEMS, VINES, ROADS
+// =====================================================================
+class Strand {
+  constructor(options) {
+    Object.assign(this, { flat: 0, ridges: 6 }, options);
+    this.reset();
+  }
+  reset() {
+    this.samples = [];
+    this.count = 0;
+    this.trimmed = 0;
+    this.normal = V(1, 0, 0);
+  }
+  sample(index) {
+    while (this.count <= index) {
+      const s = this.count * CONFIG.sampleStep;
+      const p = this.path(s);
+      const t = this.path(s + 0.08).sub(this.path(Math.max(0, s - 0.08))).normalize();
+      const n = this.normal.clone().addScaledVector(t, -this.normal.dot(t));
+      if (n.lengthSq() < 0.0001) n.set(0, 0, 1).addScaledVector(t, -t.z);
+      n.normalize();
+      this.normal.copy(n);
+      this.samples[this.count] = { s, p, t, n, b: t.clone().cross(n) };
+      this.count++;
+    }
+    return this.samples[index];
+  }
+  trim(height) {
+    const limit = Math.floor(height / CONFIG.sampleStep);
+    while (this.trimmed < limit && this.trimmed < this.count - 1) delete this.samples[this.trimmed++];
+  }
+}
+const strands = [];
+for (let i = 0; i < CONFIG.stems; i++) {
+  strands.push(new Strand({
+    kind: 'stem', index: i, path: y => stemPoint(i, y), radius: y => stemRadius(i, y),
+    material: MATERIALS.stem[i], lead: 9 - i * 2.5, sides: 18, ridges: 7
+  }));
+}
+// Thin vines wound around the outside of the whole bundle
+for (let i = 0; i < 3; i++) {
+  strands.push(new Strand({
+    kind: 'vine', index: i,
+    path: y => {
+      const angle = -y * (0.16 + i * 0.035) + i * TAU / 3;
+      const radius = packRadius(y) + CONFIG.stemRadius + 0.25 + 0.3 * noise(y / 6, 60 + i);
+      const p = trunkCentre(y);
+      p.x += Math.cos(angle) * radius;
+      p.z += Math.sin(angle) * radius;
+      return p;
+    },
+    radius: () => 0.32, material: MATERIALS.vine, lead: -5 - i * 2, sides: 7
+  }));
+}
+for (let road = 0; road < 3; road++) {
+  const way = new Strand({
+    kind: 'road', index: road, path: s => roadPoint(road, s),
+    radius: s => CONFIG.roadRadius + 0.12 * noise(s / 7, 70 + road) + (1 - smooth(s / 24)),
+    material: MATERIALS.road[road], lead: -road * 2, sides: 18, flat: 0.25, ridges: 7
+  });
+  strands.push(way);
+  // Thin vine that twines to and fro under the stalk, never over the driving side
+  strands.push(new Strand({
+    kind: 'roadVine', index: road,
+    path: s => {
+      const p = roadPoint(road, s);
+      const side = roadPoint(road, s + 0.4).sub(p).cross(UP).normalize();
+      const a = Math.PI * 1.5 + Math.sin(s * 0.7 + road * 2) * 1.2;
+      const r = CONFIG.roadRadius + 0.15;
+      p.addScaledVector(side, Math.cos(a) * r);
+      p.y += Math.sin(a) * r * 0.8;
+      return p;
+    },
+    radius: () => 0.23, material: MATERIALS.youngVine, lead: -road * 2 - 3, sides: 6
+  }));
+}
+const isRoad = strand => strand.kind === 'road' || strand.kind === 'roadVine';
+// =====================================================================
+// 11. SECONDARY BRANCHES
+// =====================================================================
+const roadCache = new Map();
+function roadSample(road, i) {
+  const key = i * 3 + road;
+  if (!roadCache.has(key)) roadCache.set(key, roadPoint(road, i * 0.5));
+  return roadCache.get(key);
+}
+function branchPath(c, k, attempt) {
+  const seed = c * 977 + k * 53 + attempt * 7.31;
+  const y0 = (c + (k * 0.618 % 1)) * CONFIG.chunkLength;
+  const a = k * 2.39996 + c * 1.1 + (random(seed) - 0.5);
+  const out = V(Math.cos(a), 0, Math.sin(a));
+  const side = V(-out.z, 0, out.x);
+  const start = trunkCentre(y0).addScaledVector(out, packRadius(y0) + 0.8);
+  const type = Math.floor(random(seed + 1) * 4);
+  const reach = 9 + random(seed + 2) * 24;
+  const hand = random(seed + 3) > 0.5 ? 1 : -1;
+  const size = 4 + random(seed + 4) * 5;
+  const points = [];
+  const N = 70;
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    let p = start.clone().addScaledVector(out, reach * t);
+    if (type === 0) {
+      // Big open loop
+      const q = smoother((t - 0.25) / 0.75) * TAU;
+      p.addScaledVector(out, Math.sin(q) * size)
+        .addScaledVector(UP, (1 - Math.cos(q)) * size + t * 5)
+        .addScaledVector(side, t * t * 7 * hand);
+    } else if (type === 1) {
+      // Down, then back up
+      p.addScaledVector(UP, -Math.sin(Math.PI * clamp(t / 0.65)) * size * 1.3 + smooth((t - 0.45) / 0.55) * size * 2)
+        .addScaledVector(side, Math.sin(t * Math.PI * 1.5) * 5 * hand);
+    } else if (type === 2) {
+      // Corkscrew
+      const q = t * TAU * 2;
+      const r = 3 * smooth(t * 2.5);
+      p.addScaledVector(side, Math.sin(q) * r * hand)
+        .addScaledVector(UP, (1 - Math.cos(q)) * r * 0.8 + t * t * 13);
+    } else {
+      // Wraps part of the way around the main stalk
+      const y = y0 + t * 18 + Math.sin(t * TAU) * 4;
+      const angle = a + t * 3.6 * hand;
+      const radius = packRadius(y0) + 0.8 + smooth(t * 2) * (5 + reach * 0.4);
+      p = trunkCentre(y);
+      p.x += Math.cos(angle) * radius;
+      p.z += Math.sin(angle) * radius;
+    }
+    points.push(p);
+  }
+  // Curled growing end
+  const end = points[N];
+  const heading = end.clone().sub(points[N - 1]).normalize();
+  const across = heading.clone().cross(side).normalize();
+  const curl = 1.4 + random(seed + 5) * 1.4;
+  for (let i = 1; i <= 24; i++) {
+    const t = i / 24;
+    const q = t * TAU * 1.2;
+    const r = curl * (1 - t * 0.6);
+    points.push(end.clone()
+      .addScaledVector(heading, Math.sin(q) * r)
+      .addScaledVector(across, (1 - Math.cos(q)) * r));
+  }
+  return { points, seed, y0, radius: 0.65 + random(seed + 6) * 0.75 };
+}
+// Rejects shapes that would cut through the stalk, a road or another branch
+function isClear(path) {
+  const probes = [];
+  for (let i = 12; i < path.points.length; i += 3) probes.push(path.points[i]);
+  const box = new THREE.Box3().setFromPoints(probes).expandByScalar(7);
+  for (const p of probes) {
+    const c = trunkCentre(p.y);
+    if (p.y < 2) return false;
+    if (Math.hypot(p.x - c.x, p.z - c.z) < packRadius(p.y) + CONFIG.stemRadius + path.radius) return false;
+  }
+  const first = Math.max(0, Math.floor((box.min.y - 20) / 0.5));
+  const last = Math.ceil((box.max.y + 20) / 0.5);
+  const roadGap = CONFIG.roadRadius + path.radius + 3;
+  for (let road = 0; road < 3; road++) {
+    for (let i = first; i <= last; i++) {
+      const q = roadSample(road, i);
+      if (!box.containsPoint(q)) continue;
+      if (probes.some(p => p.distanceToSquared(q) < roadGap * roadGap)) return false;
+    }
+  }
+  for (const chunk of chunks) {
+    for (const other of chunk.branches) {
+      if (!other || !other.probes || !box.intersectsBox(other.box)) continue;
+      const gap = path.radius + other.radius + 0.5;
+      if (probes.some(p => other.probes.some(q => p.distanceToSquared(q) < gap * gap))) return false;
+    }
+  }
+  path.probes = probes;
+  path.box = box;
+  return true;
+}
+function createBranch(c, k) {
+  let path = null;
+  for (let attempt = 0; attempt < 9 && !path; attempt++) {
+    const candidate = branchPath(c, k, attempt);
+    if (isClear(candidate)) path = candidate;
+  }
+  if (!path) return { failed: true };
+  const { points, seed, radius } = path;
+  const group = new THREE.Group();
+  scene.add(group);
+  const main = new Limb(points, radius, radius * 0.3, MATERIALS.branch[k % 3], group, 11);
+  // A thin vine winds around every branch
+  const rings = main.rings;
+  const vinePoints = rings.map((ring, i) => {
+    const a = ring.s * 0.75 + k;
+    const r = lerp(radius, radius * 0.3, i / rings.length) + 0.16;
+    return ring.p.clone().addScaledVector(ring.n, Math.cos(a) * r).addScaledVector(ring.b, Math.sin(a) * r);
+  });
+  const vine = new Limb(vinePoints, 0.18, 0.07, MATERIALS.youngVine, group, 5);
+  const specs = [];
+  let next = 4;
+  rings.forEach((ring, i) => {
+    if (ring.s < next) return;
+    next += 2 + random(seed + i) * 2;
+    const a = random(seed + i * 3) * TAU;
+    const dir = ring.n.clone().multiplyScalar(Math.cos(a)).addScaledVector(ring.b, Math.sin(a));
+    dir.y = Math.abs(dir.y) * 0.5;
+    if (dir.lengthSq() < 0.05) dir.set(ring.n.x, 0.2, ring.n.z);
+    const big = random(seed + i * 5) > 0.88 ? 1.8 : 1;
+    const size = (1.4 + random(seed + i * 7) * 1.7) * big;
+    specs.push(leafSpec(ring.p, dir, size, ring.s + 2, seed + i * 11));
+  });
+  const foliage = new Foliage(specs, MATERIALS.leaves[(c + k) % 3], group);
+  // Young branches that were passed long ago appear already grown
+  const age = Math.max(0, state.head - path.y0 - 10) * 1.6;
+  return { group, main, vine, foliage, age, y0: path.y0, radius, probes: path.probes, box: path.box, done: '' };
+}
+function updateBranch(branch, dt, speed, density) {
+  if (state.head < branch.y0 + 3) return;
+  const end = branch.main.total + 10;
+  branch.age = Math.min(end, branch.age + dt * speed);
+  const key = branch.age.toFixed(2) + ':' + density;
+  if (key === branch.done) return;
+  branch.done = key;
+  branch.main.setLength(branch.age);
+  branch.vine.setLength((branch.age - 3) / branch.main.total * branch.vine.total);
+  branch.foliage.update(branch.age, density);
+}
+// =====================================================================
+// 12. CHUNKS OF MAIN GROWTH
+// =====================================================================
+const perChunk = Math.round(CONFIG.chunkLength / CONFIG.sampleStep);
+function createThorns(chunk, strand, c) {
+  if (strand.kind !== 'stem' && strand.kind !== 'road') return;
+  const total = strand.kind === 'road' ? 16 : 10;
+  const thorns = new THREE.InstancedMesh(SHAPES.thorn, MATERIALS.thorn, total);
+  thorns.castShadow = true;
+  thorns.frustumCulled = false;
+  chunk.group.add(thorns);
+  for (let i = 0; i < total; i++) {
+    const seed = c * 311 + strands.indexOf(strand) * 37 + i;
+    const s = (c + (i + random(seed)) / total) * CONFIG.chunkLength;
+    const frame = strand.sample(Math.round(s / CONFIG.sampleStep));
+    let out;
+    if (strand.kind === 'stem') {
+      // Only on the outward face, never into a neighbouring stem
+      out = frame.p.clone().sub(trunkCentre(frame.p.y)).setY(0).normalize();
+      out.applyAxisAngle(UP, (random(seed + 1) - 0.5) * 1.4);
+    } else {
+      // Underside only, so the driving side stays clear
+      const a = random(seed + 1) * TAU;
+      out = frame.n.clone().multiplyScalar(Math.cos(a)).addScaledVector(frame.b, Math.sin(a));
+      out.y = -Math.abs(out.y) - 0.4;
+      out.normalize();
+    }
+    const position = frame.p.clone().addScaledVector(out, strand.radius(s) * 0.75);
+    const rotation = new THREE.Quaternion().setFromUnitVectors(UP, out);
+    const size = 0.55 + random(seed + 2) * 0.8;
+    const grow = t => {
+      dummy.position.copy(position);
+      dummy.quaternion.copy(rotation);
+      dummy.scale.setScalar(Math.max(0.0001, size * t));
+      dummy.updateMatrix();
+      thorns.setMatrixAt(i, dummy.matrix);
+      thorns.instanceMatrix.needsUpdate = true;
+    };
+    grow(0);
+    chunk.items.push({ s, strand, duration: 5, grow });
+  }
+}
+function addCluster(chunk, strand, position, s, duration) {
+  const cluster = new THREE.Group();
+  cluster.position.copy(position);
+  cluster.visible = false;
+  chunk.group.add(cluster);
+  chunk.items.push({ s, strand, duration, grow(t) {
+    cluster.visible = t > 0;
+    cluster.scale.setScalar(Math.max(0.001, smooth(t)));
+  } });
+  return cluster;
+}
+function createPods(chunk, strand, position, s, seed) {
+  const cluster = addCluster(chunk, strand, position, s, 20);
+  const total = 2 + Math.floor(random(seed) * 2);
+  for (let i = 0; i < total; i++) {
+    const pod = addMesh(SHAPES.pod, MATERIALS.pod, cluster);
+    pod.position.set((i - total / 2) * 0.8, -random(seed + i), random(seed + i + 9) - 0.5);
+    pod.rotation.y = random(seed + i + 3) * TAU;
+    pod.rotation.z = (random(seed + i + 6) - 0.5) * 0.35;
+    pod.scale.setScalar(0.75 + random(seed + i + 12) * 0.5);
+  }
+  chunk.hanging.push({ object: cluster, phase: random(seed) * TAU });
+}
+function createFlowers(chunk, strand, position, out, s, seed) {
+  const cluster = addCluster(chunk, strand, position, s, 16);
+  for (let f = 0; f < 4; f++) {
+    const flower = new THREE.Group();
+    flower.position.copy(out).multiplyScalar(0.5 + random(seed + f));
+    flower.position.y += f * 0.55;
+    cluster.add(flower);
+    for (let p = 0; p < 5; p++) {
+      const petal = addMesh(SHAPES.petal, MATERIALS.flower, flower);
+      petal.rotation.order = 'YXZ';
+      petal.rotation.set(-0.35, p / 5 * TAU, 0);
+    }
+    addMesh(SHAPES.bead, MATERIALS.pollenCore, flower);
+  }
+}
+function createTendril(chunk, strand, start, out, s, seed) {
+  const side = out.clone().cross(UP).normalize();
+  const turns = 2.5 + random(seed) * 2;
+  const reach = 4 + random(seed + 1) * 4;
+  // Tendrils on driving stalks hang downwards
+  const lift = strand.kind === 'roadVine' ? -1 : 1;
+  const points = [];
+  for (let i = 0; i <= 80; i++) {
+    const t = i / 80;
+    const a = t * turns * TAU;
+    const coil = 1.2 * (1 - t * 0.7) * smooth(t * 3);
+    points.push(start.clone()
+      .addScaledVector(out, t * reach)
+      .addScaledVector(side, Math.sin(a) * coil)
+      .addScaledVector(UP, ((1 - Math.cos(a)) * coil + t * t * 3) * lift));
+  }
+  const limb = new Limb(points, 0.17, 0.03, MATERIALS.youngVine, chunk.group, 5);
+  chunk.items.push({ s, strand, duration: 16, grow: t => limb.setLength(t * limb.total) });
+}
+function decorate(chunk, strand, c) {
+  if (strand.kind === 'vine' && strand.index > 1) return;
+  const L = CONFIG.chunkLength;
+  const base = c * 131 + strands.indexOf(strand) * 17;
+  const at = (fraction, seed) => {
+    const s = (c + fraction) * L;
+    const p = strand.sample(Math.round(s / CONFIG.sampleStep)).p.clone();
+    const out = p.clone().sub(trunkCentre(p.y)).setY(0).normalize();
+    out.applyAxisAngle(UP, (random(seed) - 0.5) * 1.2);
+    p.addScaledVector(out, strand.radius(s) * 0.8);
+    return { s, p, out };
+  };
+  const specs = [];
+  const count = strand.kind === 'stem' ? 3 : strand.kind === 'vine' ? 4 : strand.kind === 'roadVine' ? 6 : 0;
+  for (let i = 0; i < count; i++) {
+    const spot = at((i + random(base + i)) / count, base + i * 3);
+    // Road leaves hang below the driving surface
+    if (strand.kind === 'roadVine') spot.p.y -= 1.8;
+    const size = strand.kind === 'roadVine'
+      ? 1.5 + random(base + i + 5) * 1.2
+      : 1.8 + random(base + i + 5) * 2.4;
+    specs.push(leafSpec(spot.p, spot.out, size, spot.s, base + i * 19));
+  }
+  if (specs.length) {
+    const foliage = new Foliage(specs, MATERIALS.leaves[base % 3], chunk.group);
+    chunk.foliage.push({ strand, foliage });
+  }
+  if (strand.kind === 'stem') {
+    if ((c + strand.index) % 3 === 0) {
+      const spot = at(0.45, base + 40);
+      createPods(chunk, strand, spot.p.addScaledVector(spot.out, 0.6), spot.s, base + 41);
+    }
+    if ((c + strand.index) % 5 === 2) {
+      const spot = at(0.8, base + 50);
+      createFlowers(chunk, strand, spot.p, spot.out, spot.s, base + 51);
+    }
+  }
+  if (strand.kind === 'vine' || (strand.kind === 'roadVine' && c % 2 === 0)) {
+    const spot = at(0.6, base + 60);
+    createTendril(chunk, strand, spot.p, spot.out, spot.s, base + 61);
+  }
+}
+function createChunk(c) {
+  const group = new THREE.Group();
+  scene.add(group);
+  const chunk = { c, group, tubes: [], items: [], foliage: [], hanging: [], branches: [] };
+  for (const strand of strands) {
+    const rings = [];
+    for (let i = 0; i <= perChunk; i++) rings.push(strand.sample(c * perChunk + i));
+    const geometry = buildTube(rings, strand.sides, strand.radius, strand.flat, strand.ridges);
+    const mesh = addMesh(geometry, strand.material, group);
+    mesh.visible = false;
+    chunk.tubes.push({ strand, mesh });
+    createThorns(chunk, strand, c);
+    decorate(chunk, strand, c);
+  }
+  return chunk;
+}
+const headOf = strand => (isRoad(strand) ? state.roadHead : state.head) + strand.lead;
+function updateChunk(chunk, density) {
+  for (const { strand, mesh } of chunk.tubes) {
+    const f = clamp((headOf(strand) - CONFIG.tipLength - chunk.c * CONFIG.chunkLength) / CONFIG.chunkLength);
+    const rows = Math.floor(perChunk * f + 0.0001);
+    mesh.geometry.setDrawRange(0, rows * strand.sides * 6);
+    mesh.visible = rows > 0;
+  }
+  for (const item of chunk.items) {
+    const t = clamp((headOf(item.strand) - CONFIG.tipLength * 0.7 - item.s) / item.duration);
+    if (t !== item.last) { item.grow(t); item.last = t; }
+  }
+  for (const { strand, foliage } of chunk.foliage) {
+    foliage.update(headOf(strand) - CONFIG.tipLength * 0.7, density);
+  }
+}
+// =====================================================================
+// 13. Y SPLITS THAT END IN LEAF BRIDGES
+// =====================================================================
+function forkPath(from, to, s, rise) {
+  const points = [];
+  let previous = null;
+  for (let i = 0; i <= 160; i++) {
+    const t = i / 160;
+    const h = s + rise * t;
+    const a = roadPoint(from, h);
+    const b = roadPoint(to, h);
+    const ca = trunkCentre(a.y);
+    const cb = trunkCentre(b.y);
+    const angleA = Math.atan2(a.z - ca.z, a.x - ca.x);
+    let delta = Math.atan2(b.z - cb.z, b.x - cb.x) - angleA;
+    delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+    if (previous !== null) delta += TAU * Math.round((previous - delta) / TAU);
+    previous = delta;
+    // Starts along the parent road, then heads its own way and stops short
+    const w = 0.72 * smoother(t);
+    const radiusA = Math.hypot(a.x - ca.x, a.z - ca.z);
+    const radiusB = Math.hypot(b.x - cb.x, b.z - cb.z);
+    const bulge = Math.sin(Math.PI * t);
+    const y = lerp(a.y, b.y, w) + bulge * 3;
+    const radius = Math.max(lerp(radiusA, radiusB, w) + bulge * 7, packRadius(y) + 4.5);
+    const p = trunkCentre(y);
+    p.x += Math.cos(angleA + delta * w) * radius;
+    p.z += Math.sin(angleA + delta * w) * radius;
+    points.push(p);
+  }
+  return points;
+}
+function createBridge(number) {
+  const s = 32 + number * CONFIG.bridgeSpacing;
+  const from = number % 3;
+  const to = (from + 1) % 3;
+  const third = (from + 2) % 3;
+  const modeAt = (road, h) =>
+    roadLayout(Math.floor(h / CONFIG.segmentLength)).roads[road].mode;
+  const closed = mode => mode === 'pierce' || mode === 'tunnel';
+  let points = null, rise = 0;
+  for (const option of [18, 24, 14]) {
+    if ([from, to].some(r => closed(modeAt(r, s)) || closed(modeAt(r, s + option)))) continue;
+    const candidate = forkPath(from, to, s, option);
+    const blocked = candidate.some((p, i) => {
+      if (i % 8) return false;
+      for (let o = -2; o <= 2; o += 0.5) {
+        if (p.distanceTo(roadPoint(third, s + option * i / 160 + o)) < 5) return true;
+      }
+      return false;
+    });
+    if (!blocked) { points = candidate; rise = option; break; }
+  }
+  if (!points) return null;
+  const group = new THREE.Group();
+  scene.add(group);
+  // Thick at the split, shrinking all the way to the tip
+  const limb = new Limb(points, CONFIG.roadRadius * 0.95, 0.25, MATERIALS.road[from], group, 14);
+  const vinePoints = limb.rings.map((ring, i) => {
+    const a = ring.s * 0.6;
+    const r = lerp(CONFIG.roadRadius, 0.25, i / limb.rings.length) + 0.12;
+    const p = ring.p.clone()
+      .addScaledVector(ring.n, Math.cos(a) * r)
+      .addScaledVector(ring.b, Math.sin(a) * r);
+    p.y = Math.min(p.y, ring.p.y);
+    return p;
+  });
+  const vine = new Limb(vinePoints, 0.18, 0.06, MATERIALS.youngVine, group, 5);
+  const specs = [];
+  for (let i = 25; i < 145; i += 20) {
+    const ring = limb.rings[i];
+    const dir = ring.t.clone().cross(UP).normalize().multiplyScalar(i % 40 === 5 ? 1 : -1);
+    specs.push(leafSpec(ring.p.clone().addScaledVector(UP, -1), dir, 1.6 + random(number + i), ring.s + 2, number * 31 + i));
+  }
+  const foliage = new Foliage(specs, MATERIALS.leaves[number % 3], group);
+  const end = points[points.length - 1];
+  const landing = roadPoint(to, s + rise).add(V(0, 1.6, 0));
+  const dir = landing.sub(end);
+  const leaf = addMesh(SHAPES.leaf, MATERIALS.leaves[1], group);
+  leaf.position.copy(end);
+  orient(leaf.quaternion, dir);
+  leaf.visible = false;
+  return {
+    s, group, age: 0,
+    update(dt, speed) {
+      if (state.roadHead - CONFIG.tipLength < s) return;
+      this.age = Math.min(limb.total + 12, this.age + dt * speed);
+      limb.setLength(this.age);
+      vine.setLength((this.age - 3) / limb.total * vine.total);
+      foliage.update(this.age, Number(ui.leaves.value));
+      const t = smooth((this.age - limb.total) / 10);
+      leaf.visible = t > 0;
+      const size = Math.max(0.001, dir.length() * t);
+      leaf.scale.set(size * 0.8, size * 0.45, size);
+    }
+  };
+}
+// =====================================================================
+// 14. HOLLOW STALK TUNNELS
+// =====================================================================
+function createTunnel(n) {
+  const road = roadLayout(n).roads.findIndex(r => r.mode === 'tunnel');
+  if (road < 0) return null;
+  const L = CONFIG.segmentLength;
+  const s0 = (n + 0.25) * L, s1 = (n + 0.75) * L;
+  const rows = 100, sides = 40;
+  const positions = [], uvs = [], colors = [], indices = [], ends = [], rowEnd = [];
+  const vinePoints = [[], []];
+  const group = new THREE.Group();
+  scene.add(group);
+  const lanterns = [];
+  for (let i = 0; i <= rows; i++) {
+    const t = i / rows;
+    const s = lerp(s0, s1, t);
+    const p = roadPoint(road, s);
+    const forward = roadPoint(road, s + 0.4).sub(roadPoint(road, s - 0.4)).normalize();
+    const side = UP.clone().cross(forward).normalize();
+    const up = forward.clone().cross(side);
+    const centre = p.clone().addScaledVector(up, 2.2);
+    const radius = 4.2 + 1.2 * Math.sqrt(Math.max(0, Math.sin(Math.PI * t)));
+    for (let j = 0; j <= sides; j++) {
+      const a = j / sides * TAU;
+      const ridge = Math.cos(a * 9 + s * 0.25);
+      const r = radius * (1 + 0.045 * ridge);
+      const v = centre.clone().addScaledVector(side, Math.cos(a) * r).addScaledVector(up, Math.sin(a) * r);
+      positions.push(v.x, v.y, v.z);
+      uvs.push(j / sides * 4, s * 0.08);
+      const shade = 0.82 + 0.18 * ridge;
+      colors.push(shade, shade, shade * 0.9);
+    }
+    for (let v = 0; v < 2; v++) {
+      const a = t * TAU * 3 + v * Math.PI;
+      vinePoints[v].push(centre.clone()
+        .addScaledVector(side, Math.cos(a) * (radius + 0.4))
+        .addScaledVector(up, Math.sin(a) * (radius + 0.4)));
+    }
+    if (i === 0 || i === rows) ends.push({ centre: centre.clone(), forward, radius, row: i });
+    if (i % 14 === 7) {
+      const lantern = addMesh(SHAPES.bead, MATERIALS.lantern, group);
+      lantern.position.copy(centre).addScaledVector(up, radius - 0.5);
+      lantern.scale.setScalar(1.5);
+      lanterns.push({ mesh: lantern, s });
+    }
+  }
+  const stride = sides + 1;
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < sides; j++) {
+      // Oval windows in both side walls
+      const t = (i + 0.5) / rows;
+      const a = (j + 0.5) / sides * TAU;
+      const across = Math.atan2(Math.sin(a * 2), Math.cos(a * 2)) / 2;
+      const along = (t * 4) % 1 - 0.5;
+      const hole = t > 0.1 && t < 0.9 && (along / 0.3) ** 2 + (across / 0.65) ** 2 < 1;
+      if (hole) continue;
+      const k = i * stride + j, m = k + stride;
+      indices.push(k, k + 1, m, k + 1, m + 1, m);
+    }
+    rowEnd[i + 1] = indices.length;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  const shell = addMesh(geometry, MATERIALS.tunnel, group);
+  const lips = ends.map(end => {
+    const lip = addMesh(new THREE.TorusGeometry(end.radius, 0.42, 10, 44), MATERIALS.youngVine.clone(), group);
+    lip.material.vertexColors = false;
+    lip.position.copy(end.centre);
+    lip.quaternion.setFromUnitVectors(V(0, 0, 1), end.forward);
+    return { mesh: lip, s: lerp(s0, s1, end.row / rows) };
+  });
+  const vines = vinePoints.map(points => new Limb(points, 0.3, 0.2, MATERIALS.vine, group, 6));
+  return {
+    end: s1, group,
+    update() {
+      const f = clamp((state.roadHead - CONFIG.tipLength - s0) / (s1 - s0));
+      const row = Math.floor(f * rows);
+      geometry.setDrawRange(0, row ? rowEnd[row] : 0);
+      shell.visible = row > 0;
+      vines.forEach(vine => vine.setLength(f * vine.total));
+      for (const item of [...lips, ...lanterns]) item.mesh.visible = state.roadHead - CONFIG.tipLength > item.s;
+    }
+  };
+}
+// =====================================================================
+// 15. RACING BUGGIES
+// =====================================================================
+function createBuggy(color) {
+  const group = new THREE.Group();
+  scene.add(group);
+  const paint = new THREE.MeshStandardMaterial({ color, roughness: 0.3, metalness: 0.35 });
+  const part = (geometry, material, x, y, z) => {
+    const mesh = addMesh(geometry, material, group);
+    mesh.position.set(x, y, z);
+    return mesh;
+  };
+  part(new THREE.BoxGeometry(1.4, 0.45, 2.4), paint, 0, 0.7, 0);
+  part(new THREE.CylinderGeometry(0.28, 0.7, 1, 4).rotateY(Math.PI / 4).rotateX(Math.PI / 2), paint, 0, 0.68, 1.65);
+  part(new THREE.BoxGeometry(0.9, 0.7, 0.25), MATERIALS.tyre, 0, 1.15, -0.65);
+  part(new THREE.SphereGeometry(0.34, 12, 10), paint, 0, 1.65, -0.25);
+  part(new THREE.TorusGeometry(0.65, 0.09, 8, 20, Math.PI), MATERIALS.metal, 0, 1.2, -0.85);
+  part(new THREE.BoxGeometry(1.9, 0.12, 0.5), paint, 0, 1.35, -1.35);
+  for (const x of [-0.45, 0.45]) {
+    part(new THREE.SphereGeometry(0.15, 8, 6), MATERIALS.lantern, x, 0.75, 2.05);
+  }
+  const wheels = [];
+  const tyre = new THREE.CylinderGeometry(0.48, 0.48, 0.38, 16).rotateZ(Math.PI / 2);
+  const hub = new THREE.BoxGeometry(0.42, 0.62, 0.12);
+  for (const x of [-0.95, 0.95]) {
+    for (const z of [-0.9, 1.05]) {
+      const wheel = part(tyre, MATERIALS.tyre, x, 0.48, z);
+      addMesh(hub, MATERIALS.metal, wheel);
+      wheels.push(wheel);
+    }
+  }
+  group.scale.setScalar(1.05);
+  return { group, wheels };
+}
+const RACER_COLOURS = [0xe0402f, 0x2f7fe0, 0xf2b51d, 0x8e44c9, 0xf26b1d, 0x22b8a6];
+const racers = RACER_COLOURS.map((color, i) => ({
+  ...createBuggy(color), road: i % 3, slot: Math.floor(i / 3), s: 0,
+  position: V(), forward: V(0, 0, 1), up: V(0, 1, 0), jumped: true
+}));
+const startOf = racer => 16 + (1 - racer.slot) * 12 + racer.road * 2;
+racers.forEach(racer => { racer.s = startOf(racer); });
+function updateRacers(dt, time) {
+  const speed = Number(ui.drive.value);
+  for (const racer of racers) {
+    // Convert metres per second into distance along this stalk
+    const stretch = Math.max(0.8, roadPoint(racer.road, racer.s + 0.5)
+      .distanceTo(roadPoint(racer.road, racer.s)) * 2);
+    const move = speed * dt / stretch;
+    racer.s += move;
+    racer.jumped = false;
+    // At the growing end, go back and drive up again
+    const limit = state.roadHead - CONFIG.tipLength - 5;
+    const floor = Math.max(8, state.head - CONFIG.keepBelow + 30);
+    if (racer.s > limit || racer.s < floor) {
+      racer.s = Math.max(floor, limit - 100 + (1 - racer.slot) * 14);
+      racer.jumped = true;
+    }
+    const p = roadPoint(racer.road, racer.s);
+    const forward = roadPoint(racer.road, racer.s + 0.5)
+      .sub(roadPoint(racer.road, Math.max(0, racer.s - 0.5))).normalize();
+    const side = UP.clone().cross(forward).normalize();
+    const up = forward.clone().cross(side);
+    const surface = CONFIG.roadRadius * (1 - 0.25 * up.y * up.y) + 0.05;
+    const drift = Math.sin(time * 0.9 + racer.road * 2 + racer.slot) * 0.25;
+    racer.position.copy(p).addScaledVector(up, surface).addScaledVector(side, drift);
+    racer.forward.copy(forward);
+    racer.up.copy(up);
+    racer.group.position.copy(racer.position);
+    basis.makeBasis(side, up, forward);
+    racer.group.quaternion.setFromRotationMatrix(basis);
+    for (const wheel of racer.wheels) wheel.rotation.x += speed * dt / 0.5;
+  }
+}
+// =====================================================================
+// 16. GROWING TIPS
+// =====================================================================
+const tips = strands.map((strand, id) => {
+  const group = new THREE.Group();
+  scene.add(group);
+  const buds = [];
+  if (strand.kind === 'stem' || strand.kind === 'road') {
+    for (let i = 0; i < 3; i++) buds.push(addMesh(SHAPES.leaf, MATERIALS.youngLeaf, group));
+  }
+  return { strand, id, group, buds, mesh: null };
+});
+function updateTip(tip, time, wind) {
+  const strand = tip.strand;
+  const end = Math.max(1, headOf(strand));
+  const first = Math.floor(Math.max(0, end - CONFIG.tipLength - CONFIG.sampleStep) / CONFIG.sampleStep);
+  const last = Math.floor(end / CONFIG.sampleStep);
+  const source = [];
+  for (let i = first; i <= last; i++) source.push(strand.sample(i));
+  const a = strand.sample(last), b = strand.sample(last + 1);
+  source.push({ s: end, p: a.p.clone().lerp(b.p, end / CONFIG.sampleStep - last), t: a.t, n: a.n, b: a.b });
+  const taper = s => clamp(1 - (end - s) / CONFIG.tipLength);
+  const rings = source.map(ring => {
+    const w = taper(ring.s);
+    // The bundled stems sway together so they stay packed
+    const phase = strand.kind === 'stem' ? 0 : tip.id;
+    const swing = time * 1.4 + phase - w * 2.5;
+    const amount = (0.8 + wind * 0.4) * w * w;
+    const p = ring.p.clone();
+    p.x += Math.sin(swing) * amount;
+    p.z += Math.cos(swing) * amount;
+    return { s: ring.s, p, t: ring.t, n: ring.n, b: ring.b };
+  });
+  const geometry = buildTube(rings, strand.sides,
+    s => Math.max(0.05, strand.radius(s) * (1 - Math.pow(taper(s), 2.2))), strand.flat, strand.ridges);
+  if (tip.mesh) {
+    tip.mesh.geometry.dispose();
+    tip.mesh.geometry = geometry;
+  } else {
+    tip.mesh = addMesh(geometry, strand.material, tip.group);
+  }
+  const point = rings[rings.length - 1].p;
+  tip.buds.forEach((bud, i) => {
+    const angle = i * TAU / 3 + time * 0.3 + tip.id;
+    bud.position.copy(point);
+    orient(bud.quaternion, V(Math.cos(angle), 0.9 + 0.15 * Math.sin(time * 2 + i), Math.sin(angle)));
+    bud.scale.setScalar(strand.kind === 'stem' ? 2 : 1.6);
+  });
+}
+// =====================================================================
+// 17. GROUND, ROOTS, DISTANT VINES, POLLEN
+// =====================================================================
+function createGround() {
+  const group = new THREE.Group();
+  scene.add(group);
+  const soil = new THREE.MeshStandardMaterial({ color: 0x4a3922, map: barkTexture, roughness: 1 });
+  const ground = addMesh(new THREE.CircleGeometry(150, 80), soil, group);
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.y = -1.5;
+  // All roots bend the same way at even spacing, so they never cross
+  const rootCount = 12;
+  for (let i = 0; i < rootCount; i++) {
+    const reach = 22 + random(i + 50) * 18;
+    const points = [];
+    for (let k = 0; k <= 40; k++) {
+      const t = k / 40;
+      const a = i / rootCount * TAU + t * 0.6 + noise(t * 4, i) * 0.06;
+      const r = 7 + t * reach;
+      points.push(V(Math.cos(a) * r, 3.5 * Math.pow(1 - t, 3) + Math.sin(t * 9 + i) * 0.4 - 1, Math.sin(a) * r));
+    }
+    const root = new Limb(points, 1.5, 0.1, MATERIALS.stem[i % 4], group, 10);
+    root.setLength(root.total);
+  }
+  const specs = [];
+  for (let i = 0; i < 170; i++) {
+    const a = random(i + 200) * TAU;
+    const r = 12 + random(i + 300) * 85;
+    specs.push(leafSpec(V(Math.cos(a) * r, -1.3, Math.sin(a) * r),
+      V(Math.cos(a * 7), 0.2, Math.sin(a * 7)), 2 + random(i) * 4, 0, i * 3));
+  }
+  new Foliage(specs, MATERIALS.leaves[0], group).update(10, 2);
+}
+const distant = [];
+function createBackground() {
+  const wood = new THREE.MeshLambertMaterial({ color: 0x668455 });
+  const green = new THREE.MeshLambertMaterial({ color: 0x739650, side: THREE.DoubleSide });
+  for (let i = 0; i < 26; i++) {
+    const group = new THREE.Group();
+    scene.add(group);
+    const a = i / 26 * TAU + random(i) * 0.2;
+    const r = 100 + random(i + 10) * 110;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    for (let v = 0; v < 2; v++) {
+      const points = [];
+      for (let k = 0; k <= 60; k++) {
+        const y = k * 3;
+        const spin = y * 0.09 + v * Math.PI;
+        points.push(V(x + Math.cos(spin) * 5 + noise(y / 30, i) * 14, y,
+          z + Math.sin(spin) * 5 + noise(y / 30, i + 60) * 14));
+      }
+      const curve = new THREE.CatmullRomCurve3(points);
+      group.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 120, 1.5 + random(i) * 2, 7), wood));
+    }
+    for (let k = 0; k < 14; k++) {
+      const leaf = new THREE.Mesh(SHAPES.leaf, green);
+      leaf.position.set(x + noise(k, i) * 11, k * 13, z + noise(k, i + 3) * 11);
+      leaf.rotation.set(random(k + i) - 0.5, random(k * i + 2) * TAU, 0);
+      leaf.scale.setScalar(6 + random(k + i * 3) * 8);
+      group.add(leaf);
+    }
+    distant.push({ group, offset: random(i + 5) * 360 });
+  }
+}
+const POLLEN = 800;
+const pollenBase = new Float32Array(POLLEN * 3);
+for (let i = 0; i < POLLEN; i++) {
+  pollenBase[i * 3] = (random(i) - 0.5) * 120;
+  pollenBase[i * 3 + 1] = random(i + 1000) * 120;
+  pollenBase[i * 3 + 2] = (random(i + 2000) - 0.5) * 120;
+}
+const pollenGeometry = new THREE.BufferGeometry();
+pollenGeometry.setAttribute('position', new THREE.BufferAttribute(pollenBase.slice(), 3));
+const pollen = new THREE.Points(pollenGeometry, new THREE.PointsMaterial({
+  color: 0xffe7a0, size: 0.35, transparent: true, opacity: 0.8,
+  depthWrite: false, blending: THREE.AdditiveBlending
+}));
+pollen.frustumCulled = false;
+scene.add(pollen);
+function updateAtmosphere(time, height) {
+  const position = pollenGeometry.attributes.position;
+  for (let i = 0; i < POLLEN; i++) {
+    const rise = pollenBase[i * 3 + 1] + time * (0.6 + random(i) * 1.2);
+    position.setXYZ(i,
+      pollenBase[i * 3] + Math.sin(time * 0.5 + i) * 2,
+      height + (((rise - height) % 120) + 120) % 120 - 60,
+      pollenBase[i * 3 + 2] + Math.cos(time * 0.4 + i) * 2);
+  }
+  position.needsUpdate = true;
+  for (const item of distant) {
+    item.group.position.y = item.offset + Math.floor((height - item.offset + 180) / 360) * 360 - 90;
+  }
+}
+// =====================================================================
+// 18. STATE AND CONTROLS
+// =====================================================================
+const VIEWS = ['Orbit', 'Racer', 'Growing tip', 'Free'];
+const fresh = () => ({
+  head: CONFIG.startHeight, roadHead: CONFIG.startHeight - 5, time: 0,
+  focus: 70, nextChunk: 0, nextBridge: 0, nextTunnel: 0
+});
+const state = { ...fresh(), paused: false, view: 0 };
+let chunks = [];
+let bridges = [];
+let tunnels = [];
+const ui = {};
+for (const id of ['pause', 'view', 'restart', 'speed', 'branchSpeed', 'density', 'leaves', 'wind', 'drive', 'height']) {
+  ui[id] = document.getElementById(id);
+}
+ui.pause.onclick = () => {
+  state.paused = !state.paused;
+  ui.pause.textContent = state.paused ? 'Play' : 'Pause';
+};
+ui.view.onclick = () => {
+  state.view = (state.view + 1) % VIEWS.length;
+  const name = VIEWS[state.view];
+  ui.view.textContent = 'View: ' + name;
+  controls.enabled = name === 'Orbit' || name === 'Free';
+  controls.autoRotate = name === 'Orbit';
+  if (controls.enabled) {
+    const centre = trunkCentre(state.focus);
+    controls.target.copy(centre);
+    camera.position.copy(centre).add(V(62, 6, 86));
+  }
+};
+function disposeGroup(group) {
+  scene.remove(group);
+  group.traverse(object => {
+    if (object.isInstancedMesh) object.dispose();
+    else if (object.isMesh && !SHARED.has(object.geometry)) object.geometry.dispose();
+  });
+}
+function disposeChunk(chunk) {
+  disposeGroup(chunk.group);
+  for (const branch of chunk.branches) {
+    if (branch && branch.group) disposeGroup(branch.group);
+  }
+}
+ui.restart.onclick = () => {
+  chunks.forEach(disposeChunk);
+  bridges.forEach(bridge => disposeGroup(bridge.group));
+  tunnels.forEach(tunnel => disposeGroup(tunnel.group));
+  chunks = [];
+  bridges = [];
+  tunnels = [];
+  strands.forEach(strand => strand.reset());
+  Object.assign(state, fresh());
+  racers.forEach(racer => { racer.s = startOf(racer); racer.jumped = true; });
+  controls.target.set(0, 70, 0);
+  camera.position.set(62, 76, 86);
+};
+function updateCamera(dt) {
+  const name = VIEWS[state.view];
+  const previous = state.focus;
+  state.focus += (Math.max(70, state.head - 45) - state.focus) * Math.min(1, dt * 1.2);
+  if (name === 'Orbit' || name === 'Free') {
+    if (name === 'Orbit') {
+      const shift = trunkCentre(state.focus).sub(trunkCentre(previous));
+      controls.target.add(shift);
+      camera.position.add(shift);
+    }
+    controls.update();
+    return;
+  }
+  let position, look, blend = Math.min(1, dt * 6);
+  if (name === 'Racer') {
+    const racer = racers[0];
+    position = racer.position.clone().addScaledVector(racer.forward, -8).addScaledVector(racer.up, 3.4);
+    look = racer.position.clone().addScaledVector(racer.forward, 7).addScaledVector(racer.up, 1);
+    if (racer.jumped) blend = 1;
+  } else {
+    look = trunkCentre(state.head);
+    position = trunkCentre(state.head - 8).add(V(30, 14, 32));
+  }
+  camera.position.lerp(position, blend);
+  controls.target.lerp(look, blend);
+  camera.lookAt(controls.target);
+}
+// =====================================================================
+// 19. WORLD UPDATE AND MAIN LOOP
+// =====================================================================
+function updateWorld(dt) {
+  const L = CONFIG.chunkLength;
+  const branchSpeed = Number(ui.branchSpeed.value);
+  const density = Number(ui.density.value);
+  const leafDensity = Number(ui.leaves.value);
+  let builtChunks = 0;
+  while (state.nextChunk * L < state.head + 24 && builtChunks < 2) {
+    chunks.push(createChunk(state.nextChunk++));
+    builtChunks++;
+  }
+  // One split per frame, to avoid a pause at the start
+  if (32 + state.nextBridge * CONFIG.bridgeSpacing < state.roadHead) {
+    const bridge = createBridge(state.nextBridge++);
+    if (bridge) bridges.push(bridge);
+  }
+  if (state.nextTunnel * CONFIG.segmentLength < state.roadHead) {
+    const tunnel = createTunnel(state.nextTunnel++);
+    if (tunnel) tunnels.push(tunnel);
+  }
+  let budget = 3;
+  for (const chunk of chunks) {
+    updateChunk(chunk, leafDensity);
+    for (let k = 0; k < 12; k++) {
+      // Branches are built only when the density setting asks for them
+      const reached = state.head > chunk.c * L + 3;
+      if (k < density && !chunk.branches[k] && reached && budget > 0 && chunk.c > 0) {
+        chunk.branches[k] = createBranch(chunk.c, k);
+        budget--;
+      }
+      const branch = chunk.branches[k];
+      if (!branch || branch.failed) continue;
+      branch.group.visible = k < density;
+      if (k < density) updateBranch(branch, dt, branchSpeed, leafDensity);
+    }
+  }
+  for (const bridge of bridges) bridge.update(dt, branchSpeed);
+  for (const tunnel of tunnels) tunnel.update();
+  const floor = state.head - CONFIG.keepBelow;
+  while (chunks.length && (chunks[0].c + 1) * L < floor) disposeChunk(chunks.shift());
+  while (bridges.length && bridges[0].s < floor) disposeGroup(bridges.shift().group);
+  while (tunnels.length && tunnels[0].end < floor) disposeGroup(tunnels.shift().group);
+  for (const strand of strands) strand.trim(floor - 20);
+  if (roadCache.size > 20000) roadCache.clear();
+}
+createGround();
+createBackground();
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const wind = Number(ui.wind.value);
+  const step = state.paused ? 0 : dt;
+  state.time += step;
+  state.head += step * Number(ui.speed.value) * (1 + 0.3 * Math.sin(state.time * 0.9));
+  // Roads are much longer per metre of height, so they climb at a gentler rate
+  state.roadHead = clamp(state.roadHead + step * Number(ui.branchSpeed.value) * 0.35,
+    state.head - 60, state.head - 3);
+  windUniforms.uTime.value = state.time;
+  windUniforms.uWind.value = wind;
+  updateWorld(step);
+  updateRacers(step, state.time);
+  for (const tip of tips) updateTip(tip, state.time, wind);
+  for (const chunk of chunks) {
+    for (const pod of chunk.hanging) {
+      pod.object.rotation.z = Math.sin(state.time * 1.3 + pod.phase) * 0.12 * wind;
+    }
+  }
+  updateCamera(dt);
+  const h = controls.target.y;
+  sun.position.set(38, h + 65, 28);
+  sun.target.position.set(0, h, 0);
+  sky.position.copy(camera.position);
+  updateAtmosphere(state.time, h);
+  ui.height.textContent = 'Height: ' + Math.floor(state.head) + ' m';
+  renderer.render(scene, camera);
+});
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

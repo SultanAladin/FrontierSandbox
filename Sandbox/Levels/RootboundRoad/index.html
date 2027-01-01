@@ -1,0 +1,2155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The Rootbound Road - Endless</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  html,
+  body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #090b0c;
+    font-family: Georgia, serif;
+    color: #d8ddd8;
+  }
+  canvas {
+    display: block;
+    cursor: grab;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+  #hud {
+    position: fixed;
+    top: 14px;
+    left: 14px;
+    padding: 14px 18px;
+    background: rgba(10, 13, 14, 0.74);
+    border: 1px solid rgba(255, 170, 80, 0.22);
+    border-radius: 6px;
+    font-size: 13px;
+    line-height: 1.7;
+    user-select: none;
+  }
+  #hud h1 {
+    font-size: 16px;
+    font-weight: normal;
+    letter-spacing: 2px;
+    color: #ffc27a;
+    margin-bottom: 6px;
+  }
+  #hud b {
+    color: #ffb35c;
+  }
+  #status {
+    margin-top: 8px;
+    opacity: 0.75;
+  }
+  #loading {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #090b0c;
+    color: #ffb35c;
+    font-size: 22px;
+    letter-spacing: 4px;
+  }
+</style>
+</head>
+<body>
+<div id="loading">THE ROOTS ARE WAKING...</div>
+<div id="hud">
+  <h1>THE ROOTBOUND ROAD</h1>
+  <div><b>Drag</b> look &nbsp; <b>WASD</b> fly &nbsp; <b>Q/E</b> down/up</div>
+  <div><b>Shift</b> fast &nbsp; <b>Wheel</b> dolly</div>
+  <div><b>1</b> free &nbsp; <b>2</b> road tour &nbsp; <b>3</b> vehicle &nbsp; <b>4</b> overhead</div>
+  <div><b>G</b> replay growth &nbsp; <b>P</b> pause &nbsp; <b>L</b> season</div>
+  <div><b>[ ]</b> time speed &nbsp; <b>H</b> hide</div>
+  <div id="status"></div>
+</div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+const CONFIG = {
+  chunkLength: 120,
+  chunksBehind: 1,
+  chunksAhead: 2,
+  roadHalfWidth: 6,
+  treeCandidates: 130,  // lower to 80 if the frame rate drops
+  treeReach: 80,        // how far the forest spreads from the road
+  leavesPerTree: 2800,
+  leavesPerChunk: 1600,
+  rocksPerChunk: 110,
+  bigSpeed: 0.7,        // metres per second: thick roots creep
+  smallSpeed: 6.0,      // metres per second: thin roots race
+  serpentSpeed: 9.0,
+  triggerDistance: 85,
+  fogColor: 0x343c3d,
+  fogDensity: 0.019
+};
+const COLORS = {
+  barkDark: new THREE.Color(0x1c110b),
+  barkMid: new THREE.Color(0x4a3020),
+  barkYoung: new THREE.Color(0x75503a),
+  moss: new THREE.Color(0x40461b),
+  mossLight: new THREE.Color(0x66672a),
+  deadDark: new THREE.Color(0x2b211c),
+  deadPale: new THREE.Color(0x57483c),
+  soil: new THREE.Color(0x2c1f16),
+  soilDry: new THREE.Color(0x4a3727),
+  road: new THREE.Color(0x78624b),
+  rut: new THREE.Color(0x3d2e22),
+  plank: new THREE.Color(0x3d2e23),
+  plankDark: new THREE.Color(0x1e1712),
+  shingle: new THREE.Color(0x39332e),
+  stone: new THREE.Color(0x4b443e),
+  black: new THREE.Color(0x060403)
+};
+const SEASONS = {
+  dead: { color: 0x6b5030, density: 0.12 },
+  spring: { color: 0x7fa84a, density: 0.7 },
+  summer: { color: 0x3f6a2c, density: 1.0 },
+  autumn: { color: 0xb5601f, density: 0.8 },
+  winter: { color: 0xc8d4d8, density: 0.08 }
+};
+const SUN_DIR = new THREE.Vector3(0.08, 0.33, -0.94).normalize();
+// ============================================================
+// 2. MATH HELPERS
+// ============================================================
+let seedState = 1337;
+function setSeed(value) {
+  seedState = value | 0;
+}
+function random() {
+  seedState = (seedState + 0x6D2B79F5) | 0;
+  let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rand(min, max) {
+  return min + random() * (max - min);
+}
+function randSign() {
+  return random() < 0.5 ? -1 : 1;
+}
+function pick(list) {
+  return list[Math.floor(random() * list.length)];
+}
+function clamp(v, a, b) {
+  return Math.max(a, Math.min(b, v));
+}
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+function smooth(a, b, v) {
+  const t = clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+function noise2(x, y) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy);
+  const b = hash2(ix + 1, iy);
+  const c = hash2(ix, iy + 1);
+  const d = hash2(ix + 1, iy + 1);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+}
+function fbm(x, y) {
+  let total = 0;
+  let amp = 0.5;
+  for (let i = 0; i < 4; i++) {
+    total += noise2(x, y) * amp;
+    x *= 2.07;
+    y *= 2.07;
+    amp *= 0.5;
+  }
+  return total;
+}
+function v3(x, y, z) {
+  return new THREE.Vector3(x, y, z);
+}
+// ============================================================
+// 3. ENDLESS ROAD AND TERRAIN
+// ============================================================
+function roadX(z) {
+  return Math.sin(z * 0.022) * 8 + Math.sin(z * 0.009 + 1.3) * 7;
+}
+function roadOffset(x, z) {
+  return x - roadX(z);
+}
+function groundHeight(x, z) {
+  const d = Math.abs(roadOffset(x, z));
+  const wild = smooth(CONFIG.roadHalfWidth, 20, d);
+  const hills = (fbm(x * 0.045, z * 0.045) - 0.45) * 5.5;
+  const lumps = (fbm(x * 0.3, z * 0.3) - 0.5) * 0.7;
+  const rut = Math.exp(-Math.pow((d - 2.2) * 1.8, 2));
+  return hills * wild + lumps * (0.15 + wild) - rut * 0.16;
+}
+function groundPoint(x, z, lift = 0) {
+  return v3(x, groundHeight(x, z) + lift, z);
+}
+// A point described as (offset from road, height above ground, z)
+function roadPoint(offset, height, z) {
+  return groundPoint(roadX(z) + offset, z, height);
+}
+// ============================================================
+// 4. RENDERER, SCENE, LIGHTS
+// ============================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance'
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.35));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(CONFIG.fogColor, CONFIG.fogDensity);
+const camera = new THREE.PerspectiveCamera(
+  68,
+  window.innerWidth / window.innerHeight,
+  0.2,
+  900
+);
+const hemiLight = new THREE.HemisphereLight(0x8fa3a8, 0x17120e, 1.0);
+scene.add(hemiLight);
+const sunLight = new THREE.DirectionalLight(0xaec4cc, 1.7);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.left = -65;
+sunLight.shadow.camera.right = 65;
+sunLight.shadow.camera.top = 65;
+sunLight.shadow.camera.bottom = -65;
+sunLight.shadow.camera.near = 1;
+sunLight.shadow.camera.far = 380;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.08;
+scene.add(sunLight);
+scene.add(sunLight.target);
+const fillLight = new THREE.DirectionalLight(0x4f6670, 0.35);
+fillLight.position.set(-0.4, 0.5, 1);
+scene.add(fillLight);
+// ============================================================
+// 5. SKY
+// ============================================================
+const skyMaterial = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  uniforms: {
+    uSun: { value: SUN_DIR },
+    uHorizon: { value: new THREE.Color(CONFIG.fogColor) },
+    uTop: { value: new THREE.Color(0x0b0f12) },
+    uGlow: { value: new THREE.Color(0x56666a) },
+    uTime: { value: 0 }
+  },
+  vertexShader: `
+    varying vec3 vDir;
+    void main() {
+      vDir = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSun;
+    uniform vec3 uHorizon;
+    uniform vec3 uTop;
+    uniform vec3 uGlow;
+    uniform float uTime;
+    varying vec3 vDir;
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      float a = hash(i);
+      float b = hash(i + vec2(1.0, 0.0));
+      float c = hash(i + vec2(0.0, 1.0));
+      float d = hash(i + vec2(1.0, 1.0));
+      return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+    void main() {
+      vec3 d = normalize(vDir);
+      float h = clamp(d.y * 2.2, 0.0, 1.0);
+      vec3 col = mix(uHorizon, uTop, h);
+      vec2 uv = d.xz / (abs(d.y) + 0.25) * 1.6 + uTime * 0.008;
+      float cloud = noise(uv) * 0.6 + noise(uv * 2.7) * 0.3 + noise(uv * 6.1) * 0.1;
+      col *= 1.0 + (cloud - 0.5) * 0.7 * h;
+      float s = max(dot(d, uSun), 0.0);
+      col += uGlow * pow(s, 14.0) * 0.35;
+      col += uGlow * pow(s, 120.0) * 0.6;
+      col += uGlow * smoothstep(0.9993, 0.9996, s) * 1.6;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(600, 32, 20), skyMaterial);
+scene.add(sky);
+// ============================================================
+// 6. GROWTH SHADER
+// Each vertex knows how far along the root it is (aS).
+// uTip is how far the root has grown. Nothing ever sways.
+// ============================================================
+function patchVertex(shader) {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', `
+      #include <common>
+      attribute vec3 aCenter;
+      attribute float aS;
+      attribute float aAng;
+      uniform float uTip;
+      uniform float uTaper;
+      varying float vS;
+      varying float vAng;
+    `)
+    .replace('#include <begin_vertex>', `
+      vS = aS;
+      vAng = aAng;
+      // Young wood near the tip is thin; it thickens as it ages
+      float age = clamp((uTip - aS) / uTaper, 0.0, 1.0);
+      float girth = 0.06 + 0.94 * pow(age, 0.65);
+      vec3 transformed = aCenter + (position - aCenter) * girth;
+    `);
+}
+function makeRootMaterials(uniforms) {
+  const material = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.88,
+    metalness: 0.02
+  });
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+    patchVertex(shader);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `
+        #include <common>
+        uniform float uTip;
+        uniform float uGlow;
+        uniform float uFront;
+        varying float vS;
+        varying float vAng;
+      `)
+      .replace('#include <emissivemap_fragment>', `
+        #include <emissivemap_fragment>
+        if (vS > uTip) discard;
+        float wander = sin(vS * 0.8) * 0.07 + sin(vS * 3.1) * 0.018;
+        float d1 = abs(fract(vAng - 0.2 - wander + 0.5) - 0.5);
+        float d2 = abs(fract(vAng - 0.68 + wander * 1.4 + 0.5) - 0.5);
+        float broken = smoothstep(-0.2, 0.6, sin(vS * 0.47));
+        float vein = smoothstep(0.012, 0.002, d1) * broken;
+        vein += smoothstep(0.008, 0.001, d2) * (1.0 - broken);
+        float front = smoothstep(1.6, 0.0, uTip - vS) * uFront;
+        vec3 amber = vec3(1.0, 0.4, 0.06);
+        totalEmissiveRadiance += amber * (vein * 1.4 + front * 1.5) * uGlow;
+      `);
+  };
+  material.customProgramCacheKey = () => 'growing-root';
+  const depth = new THREE.MeshDepthMaterial({
+    depthPacking: THREE.RGBADepthPacking
+  });
+  depth.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+    patchVertex(shader);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `
+        #include <common>
+        uniform float uTip;
+        varying float vS;
+      `)
+      .replace('#include <clipping_planes_fragment>', `
+        #include <clipping_planes_fragment>
+        if (vS > uTip) discard;
+      `);
+  };
+  depth.customProgramCacheKey = () => 'growing-root-depth';
+  return { material, depth };
+}
+// ============================================================
+// 7. TUBE BUILDER
+// Tapered, ridged, twisted bark around any curve.
+// ============================================================
+function buildTube(curve, options) {
+  const {
+    r0,
+    r1,
+    s0 = 0,
+    radial = 10,
+    density = 1.4,
+    moss = 0,
+    flare = 0,
+    color = COLORS.barkMid,
+    dark = COLORS.barkDark
+  } = options;
+  const length = curve.getLength();
+  const tubular = Math.max(6, Math.ceil(length * density));
+  const frames = curve.computeFrenetFrames(tubular, false);
+  const positions = [];
+  const colors = [];
+  const centers = [];
+  const dist = [];
+  const angles = [];
+  const indices = [];
+  const tint = new THREE.Color();
+  const phase = rand(0, 20);
+  const ridges = r0 > 1 ? 6 : 4;
+  for (let i = 0; i <= tubular; i++) {
+    const u = i / tubular;
+    const center = curve.getPointAt(u);
+    const normal = frames.normals[i];
+    const binormal = frames.binormals[i];
+    const along = u * length;
+    let radius = lerp(r0, r1, u);
+    radius *= 1 + Math.sin(along * 0.9 + phase) * 0.08;
+    radius *= 1 + Math.pow(1 - u, 7) * flare;
+    for (let j = 0; j <= radial; j++) {
+      const a = j / radial;
+      const theta = a * Math.PI * 2;
+      const cos = Math.cos(theta);
+      const sin = Math.sin(theta);
+      const ridge = Math.sin(theta * ridges + along * 0.75 + phase);
+      const fibre = Math.sin(theta * 2 - along * 0.4 + phase * 2);
+      const knot = noise2(along * 0.9 + phase, cos * 2 + sin * 3);
+      const rr = radius * (1 + ridge * 0.13 + fibre * 0.07 + (knot - 0.5) * 0.34);
+      const nx = normal.x * cos + binormal.x * sin;
+      const ny = normal.y * cos + binormal.y * sin;
+      const nz = normal.z * cos + binormal.z * sin;
+      positions.push(center.x + nx * rr, center.y + ny * rr, center.z + nz * rr);
+      centers.push(center.x, center.y, center.z);
+      dist.push(s0 + along);
+      angles.push(a);
+      tint.copy(dark).lerp(color, clamp(0.52 + ridge * 0.55 + (knot - 0.5), 0, 1));
+      if (moss > 0) {
+        const patch = fbm(center.x * 0.33 + nx * 2, center.z * 0.33 + nz * 2);
+        const mask = smooth(0.25, 0.85, ny) * smooth(0.37, 0.57, patch) * moss;
+        tint.lerp(knot > 0.55 ? COLORS.mossLight : COLORS.moss, mask);
+      }
+      colors.push(tint.r, tint.g, tint.b);
+    }
+  }
+  const row = radial + 1;
+  for (let i = 0; i < tubular; i++) {
+    for (let j = 0; j < radial; j++) {
+      const a = i * row + j;
+      const b = (i + 1) * row + j;
+      indices.push(a, a + 1, b);
+      indices.push(b, a + 1, b + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setAttribute('aCenter', new THREE.Float32BufferAttribute(centers, 3));
+  geo.setAttribute('aS', new THREE.Float32BufferAttribute(dist, 1));
+  geo.setAttribute('aAng', new THREE.Float32BufferAttribute(angles, 1));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+// ============================================================
+// 8. ROOT SYSTEM: a branching organism that grows as one
+// ============================================================
+class RootSystem {
+  constructor() {
+    this.parts = [];
+    this.max = 0;
+  }
+  // Add one limb. s0 is the growth distance at which it begins.
+  add(points, options) {
+    const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal');
+    const length = curve.getLength();
+    const s0 = options.s0 || 0;
+    this.parts.push(buildTube(curve, options));
+    this.max = Math.max(this.max, s0 + length);
+    return { curve, length, s0, r0: options.r0, r1: options.r1 };
+  }
+  // Where a child would begin if it split from a limb at u
+  fork(parent, u) {
+    const tangent = parent.curve.getTangentAt(u);
+    return {
+      point: parent.curve.getPointAt(u),
+      tangent,
+      side: v3(-tangent.z, 0, tangent.x).normalize(),
+      s0: parent.s0 + parent.length * u,
+      radius: lerp(parent.r0, parent.r1, u)
+    };
+  }
+  // Merge every limb into one mesh with one growth front
+  build(chunk, settings) {
+    if (this.parts.length === 0) {
+      return null;
+    }
+    const geo = mergeGeometries(this.parts);
+    this.parts.forEach((part) => part.dispose());
+    geo.computeBoundingSphere();
+    const uniforms = {
+      uTip: { value: settings.tip },
+      uTaper: { value: settings.taper },
+      uGlow: { value: settings.glow },
+      uFront: { value: 0 }
+    };
+    const { material, depth } = makeRootMaterials(uniforms);
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.customDepthMaterial = depth;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.visible = settings.tip > 0;
+    chunk.group.add(mesh);
+    chunk.owned.push(geo, material, depth);
+    const grower = {
+      mesh,
+      uniforms,
+      speed: settings.speed,
+      end: this.max + settings.taper,
+      initial: settings.tip,
+      trigger: settings.trigger || 0,
+      z: settings.z || 0,
+      delay: settings.delay || 0,
+      wait: settings.delay || 0,
+      awake: !settings.trigger,
+      burst: settings.burst || null
+    };
+    chunk.growers.push(grower);
+    return grower;
+  }
+}
+// ============================================================
+// 9. NATURAL GROWTH PATHS
+// A tip steers towards a goal while wandering and circling,
+// the way a real root searches for support.
+// ============================================================
+function growPath(start, goal, options = {}) {
+  const {
+    step = 1.2,
+    wander = 0.5,
+    coil = 0.3,
+    loop = false,
+    keep = null
+  } = options;
+  const span = start.distanceTo(goal);
+  const count = Math.max(4, Math.ceil(span / step));
+  const dir = goal.clone().sub(start).normalize();
+  let side = v3(-dir.z, 0, dir.x);
+  if (side.lengthSq() < 0.01) {
+    side = v3(1, 0, 0);
+  }
+  side.normalize();
+  const up = side.clone().cross(dir).normalize();
+  const phase = rand(0, 50);
+  const twist = rand(0.6, 1.1) * randSign();
+  const points = [start.clone()];
+  const loopAt = Math.floor(count * rand(0.35, 0.65));
+  for (let i = 1; i <= count; i++) {
+    const u = i / count;
+    const envelope = Math.sin(u * Math.PI);
+    const p = start.clone().lerp(goal, u);
+    const s = u * span;
+    const bendA = (fbm(s * 0.17 + phase, 1.7) - 0.47) * 3.6 * wander;
+    const bendB = (fbm(s * 0.17 + phase, 9.3) - 0.47) * 2.6 * wander;
+    const angle = s * twist + phase;
+    p.addScaledVector(side, (bendA + Math.cos(angle) * coil) * envelope);
+    p.addScaledVector(up, (bendB + Math.sin(angle) * coil) * envelope);
+    p.x += (noise2(s * 0.8, phase) - 0.5) * 0.3 * wander;
+    p.y += (noise2(s * 0.8, phase + 5) - 0.5) * 0.3 * wander;
+    if (keep) {
+      keep(p);
+    }
+    points.push(p);
+    // A full curl: the tip circles once before carrying on
+    if (loop && i === loopAt) {
+      const size = clamp(span * 0.07, 0.5, 2);
+      for (let k = 1; k <= 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        const q = p.clone();
+        q.addScaledVector(dir, Math.sin(a) * size);
+        q.addScaledVector(up, (1 - Math.cos(a)) * size);
+        q.addScaledVector(side, (k / 8) * size * 0.8);
+        if (keep) {
+          keep(q);
+        }
+        points.push(q);
+      }
+    }
+  }
+  return points;
+}
+// Spiral around an existing limb
+function coilPath(limb, fromU, toU, turns, phase) {
+  const steps = Math.max(12, Math.ceil(turns * 10));
+  const frames = limb.curve.computeFrenetFrames(steps, false);
+  const points = [];
+  for (let i = 0; i <= steps; i++) {
+    const k = i / steps;
+    const u = lerp(fromU, toU, k);
+    const index = Math.round(u * steps);
+    const angle = phase + k * turns * Math.PI * 2;
+    const radius = lerp(limb.r0, limb.r1, u) + 0.12;
+    const p = limb.curve.getPointAt(u);
+    p.addScaledVector(frames.normals[index], Math.cos(angle) * radius);
+    p.addScaledVector(frames.binormals[index], Math.sin(angle) * radius);
+    points.push(p);
+  }
+  return points;
+}
+// ============================================================
+// 10. COLOSSAL DEAD TREES AND SEASONS
+// ============================================================
+const woodMaterial = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 0.95
+});
+const canopyMaterial = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 1,
+  side: THREE.DoubleSide
+});
+function designBranch(list, start, dir, length, radius, depth) {
+  const points = [start.clone()];
+  const current = start.clone();
+  const heading = dir.clone().normalize();
+  for (let i = 1; i <= 4; i++) {
+    heading.x += rand(-0.35, 0.35);
+    heading.y += rand(-0.15, 0.3);
+    heading.z += rand(-0.35, 0.35);
+    heading.normalize();
+    current.addScaledVector(heading, length / 4);
+    points.push(current.clone());
+  }
+  const end = depth > 0 ? radius * 0.52 : 0.015;
+  list.push({ points, r0: radius, r1: end, depth });
+  if (depth <= 0) {
+    return;
+  }
+  const children = depth >= 2 ? 3 : 2;
+  for (let c = 0; c < children; c++) {
+    const at = c === 0 ? 4 : Math.floor(rand(2, 4.99));
+    const childDir = heading.clone();
+    childDir.x += rand(-1.1, 1.1);
+    childDir.y += rand(-0.3, 0.8);
+    childDir.z += rand(-1.1, 1.1);
+    designBranch(list, points[at], childDir, length * rand(0.55, 0.75), end * rand(0.75, 1), depth - 1);
+  }
+}
+function designTree(height, radius, depth) {
+  const branches = [];
+  const trunk = [
+    v3(0, -0.8, 0),
+    v3(rand(-0.8, 0.8), height * 0.3, rand(-0.8, 0.8)),
+    v3(rand(-1.8, 1.8), height * 0.65, rand(-1.8, 1.8)),
+    v3(rand(-2.4, 2.4), height, rand(-2.4, 2.4))
+  ];
+  branches.push({ points: trunk, r0: radius, r1: radius * 0.35, depth: depth + 1 });
+  const curve = new THREE.CatmullRomCurve3(trunk);
+  for (let i = 0; i < 5; i++) {
+    const u = 0.4 + i * 0.12;
+    const angle = i * 2.4 + rand(-0.4, 0.4);
+    const dir = v3(Math.cos(angle), rand(0.2, 0.9), Math.sin(angle));
+    designBranch(branches, curve.getPointAt(u), dir, height * rand(0.24, 0.4), radius * lerp(0.52, 0.3, u), depth - 1);
+  }
+  return branches;
+}
+function treeGeometry(branches) {
+  const parts = branches.map((b) => {
+    const thick = b.r0 > 0.45;
+    const huge = b.r0 > 1.6;
+    const curve = new THREE.CatmullRomCurve3(b.points);
+    const geo = buildTube(curve, {
+      r0: b.r0,
+      r1: b.r1,
+      radial: huge ? 18 : thick ? 8 : 4,
+      density: thick ? 0.7 : 0.6,
+      flare: b.flare !== undefined ? b.flare : thick ? 0.5 : 0,
+      moss: huge ? 0.35 : 0,
+      color: COLORS.deadPale,
+      dark: COLORS.deadDark
+    });
+    geo.deleteAttribute('aCenter');
+    geo.deleteAttribute('aS');
+    geo.deleteAttribute('aAng');
+    return geo;
+  });
+  const merged = mergeGeometries(parts);
+  parts.forEach((part) => part.dispose());
+  return merged;
+}
+function designGiant() {
+  const height = rand(46, 70);
+  const radius = rand(2.2, 3.4);
+  const branches = [];
+  const trunk = [
+    v3(0, -1.5, 0),
+    v3(rand(-1.5, 1.5), height * 0.25, rand(-1.5, 1.5)),
+    v3(rand(-3.5, 3.5), height * 0.55, rand(-3.5, 3.5)),
+    v3(rand(-4.5, 4.5), height * 0.8, rand(-4.5, 4.5)),
+    v3(rand(-6, 6), height, rand(-6, 6))
+  ];
+  branches.push({ points: trunk, r0: radius, r1: radius * 0.22, depth: 3, flare: 0.9 });
+  // Buttress roots at the foot, unevenly spread
+  const feet = Math.floor(rand(5, 8.99));
+  for (let i = 0; i < feet; i++) {
+    const a = (i / feet) * Math.PI * 2 + rand(-0.45, 0.45);
+    const reach = radius * rand(2.1, 3.4);
+    const at = (d, y) => v3(Math.cos(a) * d, y, Math.sin(a) * d);
+    branches.push({
+      points: [
+        at(radius * 0.3, radius * rand(1.6, 3)),
+        at(radius * 1.2, radius * 0.7),
+        at(reach * 0.75, 0.2),
+        at(reach, -1.4)
+      ],
+      r0: radius * rand(0.3, 0.46),
+      r1: 0.12,
+      depth: 0,
+      flare: 0,
+      root: true
+    });
+  }
+  // Heavy split limbs high in the crown
+  const curve = new THREE.CatmullRomCurve3(trunk);
+  for (let i = 0; i < 7; i++) {
+    const u = clamp(0.36 + i * 0.095 + rand(-0.04, 0.04), 0.3, 0.96);
+    const a = i * 2.4 + rand(-0.7, 0.7);
+    const dir = v3(Math.cos(a), rand(0.1, 0.9), Math.sin(a));
+    designBranch(branches, curve.getPointAt(u), dir, height * rand(0.18, 0.32), radius * lerp(0.6, 0.25, u), 2);
+  }
+  return branches;
+}
+// Leaf cards clustered around the twigs, in random order
+function canopyGeometry(branches, count) {
+  const twigs = branches.filter((b) => b.depth === 0 && !b.root);
+  const positions = [];
+  const colors = [];
+  const indices = [];
+  const euler = new THREE.Euler();
+  for (let i = 0; i < count; i++) {
+    const twig = pick(twigs);
+    const centre = pick(twig.points.slice(2)).clone();
+    centre.add(v3(rand(-2.2, 2.2), rand(-1.6, 1.6), rand(-2.2, 2.2)));
+    const size = rand(0.4, 0.8);
+    const shade = rand(0.65, 1.25);
+    euler.set(rand(-1.2, 1.2), rand(0, 6.28), rand(-1.2, 1.2));
+    const corners = [[-1, 0], [0, -0.55], [1, 0], [0, 0.55]];
+    for (const [x, z] of corners) {
+      const p = v3(x * size, 0, z * size).applyEuler(euler).add(centre);
+      positions.push(p.x, p.y, p.z);
+      colors.push(shade, shade, shade);
+    }
+    const k = i * 4;
+    indices.push(k, k + 1, k + 2, k, k + 2, k + 3);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+// Shared shapes, built once and reused by every chunk
+const shared = {
+  giants: [],
+  rock: new THREE.DodecahedronGeometry(1, 0),
+  leaf: new THREE.CircleGeometry(0.2, 5),
+  rockMaterial: new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }),
+  leafMaterial: new THREE.MeshStandardMaterial({ roughness: 1, side: THREE.DoubleSide }),
+  groundMaterial: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 }),
+  moundMaterial: new THREE.MeshStandardMaterial({ color: 0x35261b, roughness: 1, flatShading: true })
+};
+let season = 'dead';
+function setSeason(name) {
+  season = name;
+  const s = SEASONS[name];
+  canopyMaterial.color.setHex(s.color);
+  for (const giant of shared.giants) {
+    const cards = Math.floor(CONFIG.leavesPerTree * s.density);
+    giant.canopy.setDrawRange(0, cards * 6);
+  }
+}
+function nextSeason() {
+  const names = Object.keys(SEASONS);
+  setSeason(names[(names.indexOf(season) + 1) % names.length]);
+}
+function buildSharedAssets() {
+  setSeed(99);
+  for (let i = 0; i < 6; i++) {
+    const design = designGiant();
+    shared.giants.push({
+      wood: treeGeometry(design),
+      canopy: canopyGeometry(design, CONFIG.leavesPerTree)
+    });
+  }
+  shared.leaf.rotateX(-Math.PI / 2);
+  shared.leaf.scale(1, 1, 0.55);
+  setSeason('dead');
+}
+// ============================================================
+// 11. THE GIANT ROOT: continuous mother roots
+// Described by formulas in z, so they join seamlessly forever.
+// ============================================================
+const MOTHERS = [
+  { amp: 19, freq: 0.047, phase: 0.4, radius: 2.3, arch: 12.5 },
+  { amp: 24, freq: 0.033, phase: 3.3, radius: 1.6, arch: 11 },
+  { amp: 42, freq: 0.027, phase: 1.9, radius: 1.9, arch: 14 }
+];
+function motherRadius(m, z) {
+  return m.radius * (1 + Math.sin(z * 0.083 + m.phase) * 0.2);
+}
+function motherPoint(m, z) {
+  const offset = Math.sin(z * m.freq + m.phase) * m.amp
+    + Math.sin(z * 0.13 + m.phase * 3) * 2.2;
+  const over = smooth(20, 8, Math.abs(offset));
+  const low = 0.8 + Math.max(0, Math.sin(z * 0.11 + m.phase)) * 4;
+  const high = m.arch + Math.sin(z * 0.17 + m.phase) * 1.5;
+  return roadPoint(offset, lerp(low, high, over), z);
+}
+function buildMothers(chunk, zNear, zFar) {
+  const system = new RootSystem();
+  const splits = new RootSystem();
+  for (const m of MOTHERS) {
+    const trunk = [];
+    const strandA = [];
+    const strandB = [];
+    for (let z = zNear + 3; z >= zFar - 3; z -= 3) {
+      trunk.push(motherPoint(m, z));
+    }
+    for (let z = zNear + 1.5; z >= zFar - 1.5; z -= 1.5) {
+      const p = motherPoint(m, z);
+      const r = motherRadius(m, z) * 1.08;
+      const a = z * 0.24 + m.phase;
+      strandA.push(p.clone().add(v3(Math.cos(a) * r, Math.sin(a) * r, 0)));
+      const b = -z * 0.17 + m.phase * 2;
+      strandB.push(p.clone().add(v3(Math.cos(b) * r, Math.sin(b) * r, 0)));
+    }
+    const main = system.add(trunk, {
+      r0: motherRadius(m, zNear),
+      r1: motherRadius(m, zFar),
+      radial: 20,
+      moss: 0.95
+    });
+    system.add(strandA, { r0: m.radius * 0.3, r1: m.radius * 0.3, radial: 8, moss: 0.4 });
+    system.add(strandB, { r0: m.radius * 0.18, r1: m.radius * 0.18, radial: 6, moss: 0.3 });
+    // Big splits peel off the mother and search outwards
+    let side = randSign();
+    for (let u = rand(0.05, 0.2); u < 0.95; u += rand(0.2, 0.32)) {
+      splitBig(splits, system.fork(main, u), side);
+      side *= -1;
+    }
+  }
+  system.build(chunk, { tip: 100000, speed: 0, taper: 1, glow: 0.9 });
+  splits.build(chunk, { tip: rand(16, 24), speed: CONFIG.bigSpeed, taper: 14, glow: 0.7 });
+}
+// Keeps heavy roots high wherever they cross the road
+function keepRoadClear(p) {
+  const offset = Math.abs(roadOffset(p.x, p.z));
+  const need = 9 * smooth(13, 8, offset);
+  p.y = Math.max(p.y, groundHeight(p.x, p.z) + need - 0.3);
+}
+function splitBig(system, fork, side) {
+  const end = fork.point.clone();
+  end.addScaledVector(fork.side, side * rand(13, 28));
+  end.addScaledVector(fork.tangent, rand(6, 20));
+  end.y = groundHeight(end.x, end.z) - 1;
+  const radius = fork.radius * rand(0.5, 0.65);
+  const path = growPath(fork.point, end, {
+    step: 2.2,
+    wander: 2,
+    coil: 1.1,
+    loop: random() < 0.35,
+    keep: keepRoadClear
+  });
+  const limb = system.add(path, { r0: radius, r1: 0.12, s0: 0, radial: 11, moss: 0.85 });
+  // Second and third generation splits
+  for (const u of [rand(0.2, 0.4), rand(0.5, 0.75)]) {
+    const child = system.fork(limb, u);
+    const goal = child.point.clone();
+    goal.addScaledVector(child.side, randSign() * rand(5, 13));
+    goal.addScaledVector(child.tangent, rand(2, 9));
+    goal.y = groundHeight(goal.x, goal.z) + (random() < 0.3 ? rand(4, 9) : -0.6);
+    const childPath = growPath(child.point, goal, {
+      step: 1.5,
+      wander: 1.5,
+      coil: 0.6,
+      keep: keepRoadClear
+    });
+    const branch = system.add(childPath, {
+      r0: child.radius * 0.6,
+      r1: 0.06,
+      s0: child.s0,
+      radial: 8,
+      moss: 0.6
+    });
+    const twig = system.fork(branch, rand(0.35, 0.7));
+    const twigGoal = twig.point.clone().add(v3(rand(-5, 5), rand(-2, 4), rand(-5, 5)));
+    system.add(growPath(twig.point, twigGoal, { wander: 1, keep: keepRoadClear }), {
+      r0: twig.radius * 0.65,
+      r1: 0.03,
+      s0: twig.s0,
+      radial: 6
+    });
+  }
+}
+// Old roots woven across the forest floor, away from the road
+function buildFloorRoots(chunk, zNear, zFar) {
+  const system = new RootSystem();
+  for (let i = 0; i < 16; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const z = rand(zFar, zNear);
+    const offset = side * rand(12, 45);
+    const start = roadPoint(offset, -0.8, z);
+    const end = roadPoint(offset + rand(-2, 14) * side, -0.8, z + rand(-18, 18));
+    const keep = (p) => {
+      const ground = groundHeight(p.x, p.z);
+      p.y = ground + Math.abs(Math.sin(p.x * 0.5 + p.z * 0.4)) * 1.8 - 0.1;
+    };
+    const path = growPath(start, end, { step: 1.8, wander: 2.4, coil: 0.8, keep });
+    const limb = system.add(path, { r0: rand(0.35, 0.85), r1: 0.06, radial: 9, moss: 0.9 });
+    for (const u of [0.3, 0.6]) {
+      const f = system.fork(limb, u);
+      const goal = f.point.clone().addScaledVector(f.side, randSign() * rand(4, 9));
+      goal.addScaledVector(f.tangent, rand(1, 5));
+      system.add(growPath(f.point, goal, { wander: 1.6, keep }), {
+        r0: f.radius * 0.6,
+        r1: 0.03,
+        s0: f.s0,
+        radial: 6,
+        moss: 0.7
+      });
+    }
+  }
+  system.build(chunk, { tip: 100000, speed: 0, taper: 1, glow: 0.35 });
+}
+// ============================================================
+// 12. FAST ROOTS: obstacles that grow through the AIR
+// ============================================================
+// Remember where low roots hang over the road, for the vehicle
+function recordObstacle(chunk, limb) {
+  const samples = Math.ceil(limb.length / 0.8);
+  for (let i = 0; i <= samples; i++) {
+    const u = i / samples;
+    const p = limb.curve.getPointAt(u);
+    const height = p.y - groundHeight(p.x, p.z);
+    if (height > -0.3 && height < 3.4 && Math.abs(roadOffset(p.x, p.z)) < 7) {
+      chunk.obstacles.push({ x: p.x, z: p.z, r: lerp(limb.r0, limb.r1, u) });
+    }
+  }
+}
+// Limits a root to the air, and to its own side of the road
+function airKeeper(side, reach, minHeight) {
+  return (p) => {
+    const ground = groundHeight(p.x, p.z);
+    const offset = roadOffset(p.x, p.z);
+    if (offset * side < reach) {
+      p.x = roadX(p.z) + reach * side;
+    }
+    if (Math.abs(offset) < 8) {
+      p.y = Math.max(p.y, ground + minHeight);
+    }
+  };
+}
+// Thin side shoots that fork into the air from a parent
+function sproutShoots(chunk, system, parent, side, reach) {
+  for (let u = rand(0.35, 0.45); u < 0.95; u += rand(0.13, 0.22)) {
+    const f = system.fork(parent, u);
+    const goal = f.point.clone();
+    goal.x += rand(-2.5, 2.5);
+    goal.y += rand(0.4, 3.2);
+    goal.z += rand(-3.5, 3.5);
+    const keep = airKeeper(side, reach - 0.5, 1.1);
+    const path = growPath(f.point, goal, {
+      step: 0.6,
+      wander: 0.8,
+      coil: 0.35,
+      loop: random() < 0.2,
+      keep
+    });
+    const shoot = system.add(path, {
+      r0: Math.max(0.07, f.radius * 0.55),
+      r1: 0.025,
+      s0: f.s0,
+      radial: 6,
+      density: 3,
+      color: COLORS.barkYoung
+    });
+    recordObstacle(chunk, shoot);
+    const f2 = system.fork(shoot, 0.5);
+    const goal2 = f2.point.clone().add(v3(rand(-1.5, 1.5), rand(0.3, 1.8), rand(-1.5, 1.5)));
+    system.add(growPath(f2.point, goal2, { step: 0.4, keep }), {
+      r0: f2.radius * 0.6,
+      r1: 0.012,
+      s0: f2.s0,
+      radial: 4,
+      density: 3,
+      color: COLORS.barkYoung
+    });
+  }
+}
+// A root rises from the verge and reaches out across the road
+function buildReachRoot(chunk, z, side) {
+  const system = new RootSystem();
+  const reach = rand(-1.8, 0.6);
+  const start = roadPoint(side * rand(9, 11), -0.7, z);
+  const knee = roadPoint(side * 7, rand(2, 3.2), z + rand(-2, 2));
+  const tip = roadPoint(side * reach, rand(1.5, 2.8), z + rand(-4, 4));
+  const first = growPath(start, knee, { step: 0.8, wander: 0.5, coil: 0.3 });
+  const second = growPath(knee, tip, {
+    step: 0.8,
+    wander: 0.9,
+    coil: 0.65,
+    loop: random() < 0.45,
+    keep: airKeeper(side, reach, 1.2)
+  });
+  const main = system.add(first.concat(second.slice(1)), {
+    r0: rand(0.42, 0.62),
+    r1: 0.05,
+    radial: 11,
+    density: 3,
+    moss: 0.3,
+    color: COLORS.barkYoung
+  });
+  recordObstacle(chunk, main);
+  // A companion that twines around the main root
+  const twine = coilPath(main, 0.02, 0.9, rand(3, 5), rand(0, 6));
+  system.add(twine, {
+    r0: 0.16,
+    r1: 0.03,
+    radial: 6,
+    density: 3,
+    color: COLORS.barkYoung
+  });
+  sproutShoots(chunk, system, main, side, reach);
+  system.build(chunk, {
+    tip: 0,
+    speed: CONFIG.smallSpeed * rand(0.35, 0.6),
+    taper: 4,
+    glow: 0.9,
+    trigger: CONFIG.triggerDistance,
+    z,
+    burst: start
+  });
+}
+// Roots punch out of the road and climb twisting into the air
+function buildSpikeRoots(chunk, z) {
+  const system = new RootSystem();
+  const offset = rand(-3.8, 3.8);
+  const base = roadPoint(offset, -0.8, z);
+  for (let i = 0; i < 3; i++) {
+    const angle = i * 2.1 + rand(-0.4, 0.4);
+    const height = i === 0 ? rand(4, 6) : rand(2, 3.8);
+    const lean = rand(0.6, 2);
+    const goal = roadPoint(offset + Math.cos(angle) * lean, height, z + Math.sin(angle) * lean);
+    const path = growPath(base, goal, {
+      step: 0.5,
+      wander: 0.5,
+      coil: 0.55,
+      loop: i === 1 && random() < 0.5
+    });
+    const limb = system.add(path, {
+      r0: i === 0 ? 0.46 : 0.28,
+      r1: 0.025,
+      radial: 9,
+      density: 4,
+      color: COLORS.barkYoung
+    });
+    recordObstacle(chunk, limb);
+    const f = system.fork(limb, rand(0.45, 0.65));
+    const fork = f.point.clone().add(v3(rand(-1.4, 1.4), rand(0.8, 2), rand(-1.4, 1.4)));
+    system.add(growPath(f.point, fork, { step: 0.4, coil: 0.25 }), {
+      r0: f.radius * 0.65,
+      r1: 0.015,
+      s0: f.s0,
+      radial: 5,
+      density: 4,
+      color: COLORS.barkYoung
+    });
+  }
+  system.build(chunk, {
+    tip: 0,
+    speed: CONFIG.smallSpeed,
+    taper: 2,
+    glow: 1.2,
+    trigger: rand(40, 55),
+    z,
+    burst: base
+  });
+}
+// A dead giant that roots climb, wrap, and then leave through the air
+function buildStrangledTree(chunk, z, side) {
+  const design = designTree(rand(28, 40), rand(1.5, 2.2), 2);
+  const offset = side * rand(10, 13);
+  const origin = roadPoint(offset, -0.2, z);
+  for (const branch of design) {
+    branch.points = branch.points.map((p) => p.clone().add(origin));
+  }
+  const wood = treeGeometry(design);
+  const mesh = new THREE.Mesh(wood, woodMaterial);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  chunk.group.add(mesh);
+  chunk.owned.push(wood);
+  const asLimb = (b) => ({
+    curve: new THREE.CatmullRomCurve3(b.points),
+    r0: b.r0,
+    r1: b.r1
+  });
+  const trunk = asLimb(design[0]);
+  const limbs = design.filter((b) => b.depth === 1).map(asLimb);
+  const system = new RootSystem();
+  for (let i = 0; i < 3; i++) {
+    const phase = i * 2.1 + rand(0, 1);
+    const coil = coilPath(trunk, 0.03, rand(0.35, 0.65), rand(1.5, 2.8), phase);
+    const foot = groundPoint(
+      origin.x + Math.cos(phase) * rand(3.5, 5),
+      z + Math.sin(phase) * rand(3.5, 5),
+      -0.5
+    );
+    const climb = system.add([foot, ...coil], {
+      r0: rand(0.3, 0.46),
+      r1: 0.12,
+      radial: 7,
+      density: 2.5,
+      color: COLORS.barkYoung
+    });
+    // From the trunk, jump through the air onto a branch and wrap it
+    const limb = pick(limbs);
+    const end = climb.curve.getPointAt(1);
+    const wrap = coilPath(limb, 0.1, 1, rand(2, 3.5), phase);
+    const bridge = growPath(end, wrap[0], { step: 0.7, wander: 0.7, coil: 0.4 });
+    const wrapped = system.add(bridge.concat(wrap.slice(1)), {
+      r0: 0.16,
+      r1: 0.03,
+      s0: climb.length,
+      radial: 6,
+      density: 2.5,
+      color: COLORS.barkYoung
+    });
+    // Then hang out over the road as another obstacle
+    if (i === 0) {
+      const f = system.fork(wrapped, 0.25);
+      const reach = rand(-0.5, 2);
+      const goal = roadPoint(side * reach, rand(2, 3), z + rand(-5, 5));
+      const path = growPath(f.point, goal, {
+        step: 0.8,
+        wander: 1,
+        coil: 0.5,
+        loop: random() < 0.5,
+        keep: airKeeper(side, reach, 1.4)
+      });
+      const hanger = system.add(path, {
+        r0: 0.28,
+        r1: 0.03,
+        s0: f.s0,
+        radial: 8,
+        density: 3,
+        color: COLORS.barkYoung
+      });
+      recordObstacle(chunk, hanger);
+      sproutShoots(chunk, system, hanger, side, reach);
+    }
+  }
+  system.build(chunk, {
+    tip: 0,
+    speed: CONFIG.smallSpeed,
+    taper: 5,
+    glow: 0.8,
+    trigger: CONFIG.triggerDistance + 10,
+    z
+  });
+}
+// ============================================================
+// 13. SERPENT ROOTS: in and out of the soil, again and again
+// ============================================================
+function buildSerpent(chunk, landings, thickness, trigger) {
+  const system = new RootSystem();
+  const entries = [];
+  const count = landings.length - 1;
+  let travelled = 0;
+  for (let i = 0; i < count; i++) {
+    const a = groundPoint(landings[i].x, landings[i].z, -1.4);
+    const b = groundPoint(landings[i + 1].x, landings[i + 1].z, -1.4);
+    const crosses = roadOffset(a.x, a.z) * roadOffset(b.x, b.z) < 0;
+    const apex = a.clone().lerp(b, rand(0.4, 0.6));
+    apex.x += rand(-1.5, 1.5);
+    apex.y = groundHeight(apex.x, apex.z) + (crosses ? rand(5, 8.5) : rand(3.5, 8));
+    const rise = growPath(a, apex, { step: 1.4, wander: 0.7, coil: 0.45 });
+    const fall = growPath(apex, b, {
+      step: 1.4,
+      wander: 0.7,
+      coil: 0.45,
+      loop: !crosses && random() < 0.25
+    });
+    const r0 = thickness * (1 - (i / count) * 0.55);
+    const r1 = thickness * (1 - ((i + 1) / count) * 0.55);
+    const arch = system.add(rise.concat(fall.slice(1)), {
+      r0,
+      r1,
+      s0: travelled,
+      radial: 11,
+      density: 2.4,
+      moss: 0.5,
+      color: COLORS.barkYoung
+    });
+    recordObstacle(chunk, arch);
+    // A thinner strand twisting around the arch
+    const twine = coilPath(arch, 0, 1, rand(2, 3.5), rand(0, 6));
+    system.add(twine, {
+      r0: r0 * 0.28,
+      r1: r1 * 0.2,
+      s0: travelled,
+      radial: 6,
+      density: 2.2,
+      color: COLORS.barkYoung
+    });
+    // A side shoot that splits away and dives in another direction
+    const f = system.fork(arch, rand(0.3, 0.7));
+    const dive = f.point.clone().addScaledVector(f.side, randSign() * rand(2.5, 6));
+    dive.addScaledVector(f.tangent, rand(-2, 4));
+    dive.y = groundHeight(dive.x, dive.z) - 0.9;
+    const shoot = system.add(growPath(f.point, dive, { step: 0.9, wander: 1, coil: 0.5 }), {
+      r0: f.radius * 0.5,
+      r1: 0.05,
+      s0: f.s0,
+      radial: 7,
+      density: 2.5,
+      color: COLORS.barkYoung
+    });
+    recordObstacle(chunk, shoot);
+    // A sprig reaching up into the mist
+    const g = system.fork(shoot, 0.4);
+    const sky2 = g.point.clone().add(v3(rand(-2, 2), rand(1.2, 3), rand(-2, 2)));
+    system.add(growPath(g.point, sky2, { step: 0.5, coil: 0.3 }), {
+      r0: g.radius * 0.6,
+      r1: 0.012,
+      s0: g.s0,
+      radial: 5,
+      density: 3,
+      color: COLORS.barkYoung
+    });
+    entries.push({ point: groundPoint(a.x, a.z), s: travelled + 0.5, size: r0 });
+    travelled += arch.length;
+    entries.push({ point: groundPoint(b.x, b.z), s: travelled - 1.5, size: r1 });
+  }
+  const grower = system.build(chunk, {
+    tip: 0,
+    speed: CONFIG.serpentSpeed,
+    taper: 6,
+    glow: 1.0,
+    trigger,
+    z: landings[0].z
+  });
+  // Broken earth appears where the root enters or leaves the soil
+  for (const entry of entries) {
+    const mound = new THREE.Mesh(shared.rock, shared.moundMaterial);
+    mound.position.copy(entry.point);
+    mound.scale.set(entry.size * 2.1, entry.size * 0.65, entry.size * 2.1);
+    mound.rotation.y = rand(0, 6.28);
+    mound.receiveShadow = true;
+    mound.visible = false;
+    chunk.group.add(mound);
+    chunk.mounds.push({ mesh: mound, grower, s: entry.s });
+  }
+}
+function buildRoadSerpent(chunk, startZ) {
+  const landings = [];
+  let side = randSign();
+  let z = startZ;
+  for (let i = 0; i < 5; i++) {
+    landings.push({ x: roadX(z) + side * rand(7.5, 12), z });
+    z -= rand(8, 11);
+    side *= -1;
+  }
+  buildSerpent(chunk, landings, rand(0.6, 0.85), 100);
+}
+function buildForestSerpent(chunk, startZ, side) {
+  const landings = [];
+  let offset = rand(14, 35);
+  let z = startZ;
+  for (let i = 0; i < 6; i++) {
+    landings.push({ x: roadX(z) + side * offset, z });
+    offset = clamp(offset + rand(-13, 13), 10, 45);
+    z -= rand(3, 14);
+  }
+  buildSerpent(chunk, landings, rand(0.9, 1.4), 125);
+}
+// ============================================================
+// 14. RUINED HOUSES HELD BY ROOTS
+// ============================================================
+function paintBox(parts, matrix, size, pos, color, rx = 0, rz = 0) {
+  const geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
+  geo.rotateX(rx);
+  geo.rotateZ(rz);
+  geo.translate(pos[0], pos[1], pos[2]);
+  geo.applyMatrix4(matrix);
+  const count = geo.attributes.position.count;
+  const colors = new Float32Array(count * 3);
+  const shade = rand(0.75, 1.25);
+  for (let i = 0; i < count; i++) {
+    colors[i * 3] = color.r * shade;
+    colors[i * 3 + 1] = color.g * shade;
+    colors[i * 3 + 2] = color.b * shade;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.deleteAttribute('uv');
+  parts.push(geo);
+}
+function buildHouse(chunk, z, side) {
+  const base = roadPoint(side * 27, -0.4, z);
+  const matrix = new THREE.Matrix4().makeRotationY(-side * Math.PI / 2 + rand(-0.3, 0.3));
+  matrix.setPosition(base);
+  const parts = [];
+  const box = (size, pos, color, rx, rz) => paintBox(parts, matrix, size, pos, color, rx, rz);
+  box([9, 6.4, 7], [0, 3.2, 0], COLORS.plankDark);
+  for (let x = -4.3; x <= 4.3; x += 0.55) {
+    box([0.45, 6.4 + rand(-0.5, 0.2), 0.12], [x, 3.2, 3.56], COLORS.plank, 0, rand(-0.02, 0.02));
+    box([0.45, 6.4, 0.12], [x, 3.2, -3.56], COLORS.plank);
+  }
+  for (let d = -3.3; d <= 3.3; d += 0.55) {
+    box([0.12, 6.4, 0.45], [4.56, 3.2, d], COLORS.plank);
+    box([0.12, 6.4, 0.45], [-4.56, 3.2, d], COLORS.plank);
+  }
+  for (const x of [-4.55, -1.6, 1.6, 4.55]) {
+    box([0.32, 6.6, 0.32], [x, 3.3, 3.66], COLORS.plankDark);
+  }
+  box([9.6, 0.35, 0.35], [0, 3.4, 3.72], COLORS.plankDark);
+  box([1.7, 2.9, 0.15], [0, 1.45, 3.7], COLORS.black);
+  for (const x of [-3, 3]) {
+    for (const y of [1.8, 4.9]) {
+      box([1.2, 1.2, 0.15], [x, y, 3.72], COLORS.black);
+      box([0.1, 1.3, 0.2], [x, y, 3.76], COLORS.deadDark);
+      box([1.3, 0.1, 0.2], [x, y, 3.76], COLORS.deadDark);
+    }
+  }
+  // Shingled roof with missing tiles
+  const pitch = 0.72;
+  for (const s of [-1, 1]) {
+    for (let row = 0; row < 10; row++) {
+      const along = (row + 0.5) * 0.64;
+      const y = 10.5 - Math.sin(pitch) * along;
+      const d = s * Math.cos(pitch) * along;
+      for (let x = -5.1; x <= 5.1; x += 0.8) {
+        if (random() > 0.07) {
+          box([0.76, 0.12, 0.74], [x + (row % 2) * 0.3, y, d], COLORS.shingle, s * pitch, rand(-0.05, 0.05));
+        }
+      }
+    }
+  }
+  box([11, 0.3, 0.3], [0, 10.55, 0], COLORS.plankDark);
+  for (const x of [-4.5, 4.5]) {
+    for (let level = 0; level < 8; level++) {
+      box([0.18, 0.46, 7.3 * (1 - level / 8.4)], [x, 6.6 + level * 0.47, 0], COLORS.plank);
+    }
+  }
+  // Sagging porch
+  for (const x of [-4.2, -1.5, 1.5, 4.2]) {
+    box([0.25, 3.2, 0.25], [x, 1.6, 5.4], COLORS.plank, 0, rand(-0.1, 0.1));
+  }
+  box([9.4, 0.2, 2.4], [0, 3.25, 4.7], COLORS.plankDark, 0.12, 0.03);
+  const geo = mergeGeometries(parts);
+  parts.forEach((part) => part.dispose());
+  const mesh = new THREE.Mesh(geo, woodMaterial);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  chunk.group.add(mesh);
+  chunk.owned.push(geo);
+  // Roots that climb over the roof
+  const system = new RootSystem();
+  const world = (x, y, d) => v3(x, y, d).applyMatrix4(matrix);
+  for (let i = 0; i < 3; i++) {
+    const x = -3.5 + i * 3.5 + rand(-0.8, 0.8);
+    const guide = [
+      world(x * 2.2, -1, -9),
+      world(x * 1.1, 6, -5),
+      world(x * 0.5, 11.2, -0.5),
+      world(x * 0.9, 8.5, 3),
+      world(x * 1.4, 5, 5.8),
+      world(x * 1.8, 0.6, 7),
+      world(x * 2.6, -1, 11)
+    ];
+    const limb = system.add(guide, { r0: rand(0.6, 0.85), r1: 0.1, radial: 12, moss: 0.9 });
+    const f = system.fork(limb, rand(0.35, 0.55));
+    const goal = world(x * 2 + rand(-3, 3), -0.5, rand(5, 9));
+    system.add(growPath(f.point, goal, { wander: 0.8, coil: 0.5 }), {
+      r0: f.radius * 0.55,
+      r1: 0.04,
+      s0: f.s0,
+      radial: 7
+    });
+  }
+  system.build(chunk, { tip: 14, speed: CONFIG.bigSpeed, taper: 8, glow: 0.8 });
+}
+// ============================================================
+// 15. GROUND, SCATTERED FOREST AND SCENERY
+// ============================================================
+function buildGround(chunk, zNear, zFar) {
+  const length = zNear - zFar;
+  const geo = new THREE.PlaneGeometry(220, length, 160, 120);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, 0, (zNear + zFar) / 2);
+  const pos = geo.attributes.position;
+  const normals = geo.attributes.normal;
+  const colors = new Float32Array(pos.count * 3);
+  const color = new THREE.Color();
+  const normal = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    pos.setY(i, groundHeight(x, z));
+    // Normals from the height function, so chunks join without seams
+    const e = 0.5;
+    normal.set(
+      groundHeight(x - e, z) - groundHeight(x + e, z),
+      2 * e,
+      groundHeight(x, z - e) - groundHeight(x, z + e)
+    ).normalize();
+    normals.setXYZ(i, normal.x, normal.y, normal.z);
+    const d = Math.abs(roadOffset(x, z));
+    const grain = fbm(x * 0.5, z * 0.5);
+    color.copy(COLORS.soil).lerp(COLORS.soilDry, grain);
+    const mossy = smooth(0.47, 0.65, fbm(x * 0.12 + 7, z * 0.12)) * smooth(7, 12, d);
+    color.lerp(COLORS.moss, mossy * 0.6);
+    const edge = d + (noise2(x * 0.6, z * 0.6) - 0.5) * 2.5;
+    color.lerp(COLORS.road, (1 - smooth(3.8, 6.5, edge)) * (0.65 + grain * 0.35));
+    color.lerp(COLORS.rut, Math.exp(-Math.pow((d - 2.2) * 1.7, 2)) * 0.75);
+    color.multiplyScalar(0.8 + noise2(x * 2.3, z * 2.3) * 0.4);
+    colors[i * 3] = color.r;
+    colors[i * 3 + 1] = color.g;
+    colors[i * 3 + 2] = color.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const ground = new THREE.Mesh(geo, shared.groundMaterial);
+  ground.receiveShadow = true;
+  chunk.group.add(ground);
+  chunk.owned.push(geo);
+}
+function addInstances(chunk, geometry, material, count, place) {
+  const mesh = new THREE.InstancedMesh(geometry, material, count);
+  const dummy = new THREE.Object3D();
+  const tint = new THREE.Color(1, 1, 1);
+  for (let i = 0; i < count; i++) {
+    tint.setRGB(1, 1, 1);
+    place(dummy, tint, i);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+    mesh.setColorAt(i, tint);
+  }
+  mesh.receiveShadow = true;
+  mesh.computeBoundingSphere();
+  chunk.group.add(mesh);
+  chunk.owned.push(mesh);
+  return mesh;
+}
+// Possible tree spots for one chunk. The same index always gives
+// the same list, so neighbouring chunks can check each other.
+function treeCandidates(index) {
+  const savedSeed = seedState;
+  setSeed(Math.imul(index + 9000, 6007) + 55);
+  const zNear = -index * CONFIG.chunkLength;
+  const list = [];
+  for (let i = 0; i < CONFIG.treeCandidates; i++) {
+    const z = zNear - random() * CONFIG.chunkLength;
+    // Mostly mid-sized, some young, a few true colossi
+    const roll = random();
+    const scale = roll < 0.3 ? rand(0.35, 0.55)
+      : roll < 0.85 ? rand(0.6, 0.9)
+        : rand(0.95, 1.25);
+    // The forest edge wanders in and out instead of lining the road
+    const side = randSign();
+    const edge = noise2(z * 0.07, side * 13.7) * 12;
+    const nearest = 7.5 + scale * 9 + edge;
+    const offset = side * rand(nearest, CONFIG.treeReach);
+    const x = roadX(z) + offset;
+    const tree = {
+      x,
+      z,
+      scale,
+      priority: random() + scale * 0.4,
+      height: rand(0.8, 1.2),
+      turn: rand(0, 6.28),
+      leanX: rand(-0.09, 0.09),
+      leanZ: rand(-0.09, 0.09),
+      variant: Math.floor(random() * shared.giants.length)
+    };
+    // Thickets in some places, open clearings in others
+    const density = smooth(0.25, 0.65, noise2(x * 0.03 + 31, z * 0.03));
+    if (random() < 0.15 + density * 0.85) {
+      list.push(tree);
+    }
+  }
+  setSeed(savedSeed);
+  return list;
+}
+// Keep a candidate only if no stronger neighbour crowds it
+function scatterTrees(index) {
+  const own = treeCandidates(index);
+  const near = own.concat(treeCandidates(index - 1), treeCandidates(index + 1));
+  return own.filter((a) => near.every((b) => {
+    if (b.priority <= a.priority) {
+      return true;
+    }
+    const gap = 3.5 + (a.scale + b.scale) * 5;
+    return Math.hypot(a.x - b.x, a.z - b.z) >= gap;
+  }));
+}
+function buildGiantForest(chunk, clearings) {
+  const placements = shared.giants.map(() => []);
+  const dummy = new THREE.Object3D();
+  for (const tree of scatterTrees(chunk.index)) {
+    const blocked = clearings.some((c) => Math.hypot(tree.x - c.x, tree.z - c.z) < c.r);
+    if (blocked) {
+      continue;
+    }
+    dummy.position.copy(groundPoint(tree.x, tree.z, -0.8 * tree.scale));
+    dummy.rotation.set(tree.leanX, tree.turn, tree.leanZ);
+    dummy.scale.set(tree.scale, tree.scale * tree.height, tree.scale);
+    dummy.updateMatrix();
+    placements[tree.variant].push(dummy.matrix.clone());
+  }
+  shared.giants.forEach((giant, v) => {
+    const list = placements[v];
+    if (list.length === 0) {
+      return;
+    }
+    for (const [geo, material, shadow] of [
+      [giant.wood, woodMaterial, true],
+      [giant.canopy, canopyMaterial, false]
+    ]) {
+      const mesh = new THREE.InstancedMesh(geo, material, list.length);
+      list.forEach((matrix, i) => mesh.setMatrixAt(i, matrix));
+      mesh.castShadow = shadow;
+      mesh.receiveShadow = true;
+      mesh.computeBoundingSphere();
+      chunk.group.add(mesh);
+      chunk.owned.push(mesh);
+    }
+  });
+}
+function buildScenery(chunk, zNear, zFar) {
+  addInstances(chunk, shared.rock, shared.rockMaterial, CONFIG.rocksPerChunk, (dummy, tint) => {
+    const z = rand(zFar, zNear);
+    const s = Math.pow(random(), 2.5) * 0.9 + 0.08;
+    dummy.position.copy(roadPoint(randSign() * rand(4.8, 30), s * 0.15, z));
+    dummy.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
+    dummy.scale.set(s * rand(0.8, 1.6), s * 0.6, s);
+    tint.copy(COLORS.stone).multiplyScalar(rand(0.6, 1.2));
+  });
+  const leafColors = [0x4d2f18, 0x6a4322, 0x35261a, 0x5c4a2a];
+  addInstances(chunk, shared.leaf, shared.leafMaterial, CONFIG.leavesPerChunk, (dummy, tint) => {
+    const z = rand(zFar, zNear);
+    const offset = randSign() * (2.5 + Math.pow(random(), 1.4) * 22);
+    dummy.position.copy(roadPoint(offset, 0.06, z));
+    dummy.rotation.set(rand(-0.4, 0.4), rand(0, 6.28), rand(-0.4, 0.4));
+    dummy.scale.setScalar(rand(0.5, 1.4));
+    tint.setHex(pick(leafColors));
+  });
+}
+// ============================================================
+// 16. INFINITE CHUNK STREAMING
+// Chunk i covers z from -i*length down to -(i+1)*length.
+// ============================================================
+const chunks = new Map();
+function buildChunk(index) {
+  const zNear = -index * CONFIG.chunkLength;
+  const zFar = zNear - CONFIG.chunkLength;
+  const chunk = {
+    index,
+    group: new THREE.Group(),
+    owned: [],
+    growers: [],
+    obstacles: [],
+    mounds: []
+  };
+  // Same index always produces the same chunk
+  setSeed(Math.imul(index + 5000, 7919) + 1337);
+  const houseZ = zNear - rand(45, 75);
+  const houseSide = index % 2 === 0 ? -1 : 1;
+  const strangled = [
+    { z: zNear - rand(25, 40), side: randSign() },
+    { z: zNear - rand(85, 100), side: randSign() }
+  ];
+  // Open ground around the house and the strangled trees
+  const clearings = [
+    { x: roadX(houseZ) + houseSide * 27, z: houseZ, r: 19 },
+    ...strangled.map((t) => ({ x: roadX(t.z) + t.side * 11.5, z: t.z, r: 11 }))
+  ];
+  buildGround(chunk, zNear, zFar);
+  buildScenery(chunk, zNear, zFar);
+  buildGiantForest(chunk, clearings);
+  buildMothers(chunk, zNear, zFar);
+  buildFloorRoots(chunk, zNear, zFar);
+  let side = index % 2 === 0 ? 1 : -1;
+  for (let z = zNear - 15; z > zFar + 5; z -= 30) {
+    buildReachRoot(chunk, z + rand(-4, 4), side);
+    buildSpikeRoots(chunk, z - 15 + rand(-3, 3));
+    side *= -1;
+  }
+  buildRoadSerpent(chunk, zNear - 6);
+  buildRoadSerpent(chunk, zNear - 68);
+  buildForestSerpent(chunk, zNear - rand(5, 25), 1);
+  buildForestSerpent(chunk, zNear - rand(45, 65), -1);
+  for (const t of strangled) {
+    buildStrangledTree(chunk, t.z, t.side);
+  }
+  buildHouse(chunk, houseZ, houseSide);
+  scene.add(chunk.group);
+  chunks.set(index, chunk);
+}
+function removeChunk(index) {
+  const chunk = chunks.get(index);
+  scene.remove(chunk.group);
+  chunk.owned.forEach((item) => item.dispose());
+  chunks.delete(index);
+}
+// Builds at most `budget` missing chunks, then discards distant ones
+function streamChunks(focusZ, budget) {
+  const current = Math.floor(-focusZ / CONFIG.chunkLength);
+  const first = current - CONFIG.chunksBehind;
+  const last = current + CONFIG.chunksAhead;
+  for (const index of [...chunks.keys()]) {
+    if (index < first || index > last) {
+      removeChunk(index);
+    }
+  }
+  const order = [current, current + 1, current - 1, current + 2];
+  for (const index of order) {
+    if (budget > 0 && index >= first && index <= last && !chunks.has(index)) {
+      buildChunk(index);
+      budget--;
+    }
+  }
+}
+// ============================================================
+// 17. GROWTH UPDATE
+// ============================================================
+function updateGrowth(dt, focusZ) {
+  for (const chunk of chunks.values()) {
+    for (const g of chunk.growers) {
+      const tip = g.uniforms.uTip;
+      if (!g.awake) {
+        if (focusZ - g.z < g.trigger) {
+          g.awake = true;
+          if (g.burst) {
+            burstDirt(g.burst.x, g.burst.y + 0.8, g.burst.z, 60, 6);
+          }
+        }
+        continue;
+      }
+      if (g.wait > 0) {
+        g.wait -= dt;
+        continue;
+      }
+      if (tip.value < g.end) {
+        tip.value = Math.min(g.end, tip.value + g.speed * dt);
+        g.uniforms.uFront.value = g.speed > 0 ? 1 : 0;
+      } else {
+        g.uniforms.uFront.value = 0;
+      }
+      g.mesh.visible = tip.value > 0;
+    }
+    for (const m of chunk.mounds) {
+      if (!m.mesh.visible && m.grower.uniforms.uTip.value >= m.s) {
+        m.mesh.visible = true;
+        const p = m.mesh.position;
+        burstDirt(p.x, p.y + 0.4, p.z, 30, 5);
+      }
+    }
+  }
+}
+function replayGrowth() {
+  for (const chunk of chunks.values()) {
+    for (const g of chunk.growers) {
+      g.uniforms.uTip.value = g.initial;
+      g.mesh.visible = g.initial > 0;
+      g.awake = !g.trigger;
+      g.wait = g.delay;
+    }
+    for (const m of chunk.mounds) {
+      m.mesh.visible = false;
+    }
+  }
+}
+// ============================================================
+// 18. PARTICLES
+// ============================================================
+const MAX_DIRT = 900;
+const dirtPositions = new Float32Array(MAX_DIRT * 3).fill(0);
+const dirtVelocities = new Float32Array(MAX_DIRT * 3);
+const dirtLife = new Float32Array(MAX_DIRT);
+for (let i = 0; i < MAX_DIRT; i++) {
+  dirtPositions[i * 3 + 1] = -1000;
+}
+const dirtGeo = new THREE.BufferGeometry();
+dirtGeo.setAttribute('position', new THREE.BufferAttribute(dirtPositions, 3));
+const dirtPoints = new THREE.Points(dirtGeo, new THREE.PointsMaterial({
+  color: 0x6b503a,
+  size: 0.22
+}));
+dirtPoints.frustumCulled = false;
+scene.add(dirtPoints);
+let dirtCursor = 0;
+function burstDirt(x, y, z, count, power) {
+  for (let i = 0; i < count; i++) {
+    const k = dirtCursor * 3;
+    dirtPositions[k] = x + (Math.random() - 0.5) * 1.6;
+    dirtPositions[k + 1] = y;
+    dirtPositions[k + 2] = z + (Math.random() - 0.5) * 1.6;
+    dirtVelocities[k] = (Math.random() - 0.5) * power;
+    dirtVelocities[k + 1] = Math.random() * power * 1.4;
+    dirtVelocities[k + 2] = (Math.random() - 0.5) * power;
+    dirtLife[dirtCursor] = 0.8 + Math.random() * 0.8;
+    dirtCursor = (dirtCursor + 1) % MAX_DIRT;
+  }
+}
+function updateDirt(dt) {
+  for (let i = 0; i < MAX_DIRT; i++) {
+    if (dirtLife[i] <= 0) {
+      continue;
+    }
+    const k = i * 3;
+    dirtLife[i] -= dt;
+    dirtVelocities[k + 1] -= 14 * dt;
+    dirtPositions[k] += dirtVelocities[k] * dt;
+    dirtPositions[k + 1] += dirtVelocities[k + 1] * dt;
+    dirtPositions[k + 2] += dirtVelocities[k + 2] * dt;
+    if (dirtLife[i] <= 0) {
+      dirtPositions[k + 1] = -1000;
+    }
+  }
+  dirtGeo.attributes.position.needsUpdate = true;
+}
+const dustMaterial = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uTime: { value: 0 },
+    uCam: { value: new THREE.Vector3() }
+  },
+  vertexShader: `
+    uniform float uTime;
+    uniform vec3 uCam;
+    varying float vAlpha;
+    void main() {
+      vec3 box = vec3(60.0, 22.0, 60.0);
+      vec3 p = position;
+      p.x += sin(uTime * 0.2 + position.z) * 1.5 + uTime * 0.25;
+      p.y += sin(uTime * 0.35 + position.x) * 0.8;
+      p = mod(p - uCam + box * 0.5, box) - box * 0.5 + uCam;
+      vec4 mv = viewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = clamp(55.0 / -mv.z, 1.0, 6.0);
+      vAlpha = smoothstep(30.0, 8.0, -mv.z);
+    }
+  `,
+  fragmentShader: `
+    varying float vAlpha;
+    void main() {
+      float d = length(gl_PointCoord - 0.5);
+      float a = smoothstep(0.5, 0.0, d) * vAlpha * 0.3;
+      gl_FragColor = vec4(0.7, 0.8, 0.75, a);
+    }
+  `
+});
+function buildDust() {
+  const positions = [];
+  for (let i = 0; i < 1800; i++) {
+    positions.push(rand(-30, 30), rand(-11, 11), rand(-30, 30));
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  const dust = new THREE.Points(geo, dustMaterial);
+  dust.frustumCulled = false;
+  scene.add(dust);
+}
+// ============================================================
+// 19. DRIFTING MIST (follows you forever)
+// ============================================================
+const mists = [];
+const mistMaterial = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  uniforms: {
+    uTime: { value: 0 }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    varying vec3 vWorld;
+    varying float vDepth;
+    void main() {
+      vUv = uv;
+      vec4 world = modelMatrix * vec4(position, 1.0);
+      vWorld = world.xyz;
+      vec4 mv = viewMatrix * world;
+      vDepth = -mv.z;
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    varying vec2 vUv;
+    varying vec3 vWorld;
+    varying float vDepth;
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+    }
+    void main() {
+      vec2 p = vec2(vWorld.x + vWorld.z * 0.4 + uTime * 0.9, vWorld.y * 2.0);
+      float n = noise(p * 0.16) * 0.65 + noise(p * 0.45 - uTime * 0.12) * 0.35;
+      float edge = smoothstep(0.5, 0.1, length(vUv - 0.5));
+      float nearFade = smoothstep(4.0, 18.0, vDepth);
+      float farFade = smoothstep(150.0, 60.0, vDepth);
+      float a = edge * smoothstep(0.3, 0.8, n) * nearFade * farFade * 0.3;
+      gl_FragColor = vec4(0.13, 0.17, 0.175, a);
+      #include <colorspace_fragment>
+    }
+  `
+});
+function buildMist() {
+  for (let i = 0; i < 70; i++) {
+    const geo = new THREE.PlaneGeometry(rand(16, 34), rand(4, 10));
+    const mesh = new THREE.Mesh(geo, mistMaterial);
+    scene.add(mesh);
+    mists.push({
+      mesh,
+      slot: i * (220 / 70),
+      offset: rand(-30, 30),
+      height: rand(0.6, 6),
+      phase: rand(0, 6.28)
+    });
+  }
+}
+function updateMist(focusZ, time) {
+  const span = 220;
+  for (const m of mists) {
+    const rel = ((((m.slot - focusZ) % span) + span) % span);
+    const z = focusZ + 30 - rel;
+    const x = roadX(z) + m.offset + Math.sin(time * 0.08 + m.phase) * 6;
+    m.mesh.position.set(x, groundHeight(x, z) + m.height, z);
+    m.mesh.rotation.y = camera.rotation.y;
+  }
+}
+// ============================================================
+// 20. TEST VEHICLE
+// ============================================================
+const car = new THREE.Group();
+const wheels = [];
+const carState = { z: 0, offset: 0, target: 0, speed: 11 };
+function carPart(w, h, d, x, y, z, material) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  car.add(mesh);
+}
+function buildCar() {
+  const body = new THREE.MeshStandardMaterial({ color: 0x6e1f14, roughness: 0.5, metalness: 0.4 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x151312, roughness: 0.7 });
+  const lamp = new THREE.MeshBasicMaterial({ color: 0xffe2b0 });
+  const tail = new THREE.MeshBasicMaterial({ color: 0xff2010 });
+  carPart(2, 0.6, 3.8, 0, 0.95, 0, body);
+  carPart(1.7, 0.65, 1.8, 0, 1.55, 0.35, body);
+  carPart(1.6, 0.42, 0.08, 0, 1.6, -0.58, dark);
+  carPart(2.2, 0.25, 0.3, 0, 0.75, -2, dark);
+  carPart(2.2, 0.25, 0.3, 0, 0.75, 2, dark);
+  for (const x of [-0.65, 0.65]) {
+    carPart(0.38, 0.2, 0.08, x, 1.03, -1.94, lamp);
+    carPart(0.38, 0.14, 0.08, x, 1.03, 1.94, tail);
+  }
+  const wheelGeo = new THREE.CylinderGeometry(0.52, 0.52, 0.4, 14);
+  wheelGeo.rotateZ(Math.PI / 2);
+  for (const x of [-1.08, 1.08]) {
+    for (const z of [-1.3, 1.3]) {
+      const wheel = new THREE.Mesh(wheelGeo, dark);
+      wheel.position.set(x, 0.52, z);
+      wheel.castShadow = true;
+      car.add(wheel);
+      wheels.push(wheel);
+    }
+  }
+  const headlight = new THREE.SpotLight(0xffd9a0, 120, 45, 0.5, 0.6, 1.6);
+  headlight.position.set(0, 1.2, -2);
+  headlight.target.position.set(0, 0, -14);
+  car.add(headlight);
+  car.add(headlight.target);
+  scene.add(car);
+}
+// Pick the lane with the fewest roots in front of it
+function chooseLane() {
+  const lanes = [-4.5, -3, -1.5, 0, 1.5, 3, 4.5];
+  const scores = lanes.map((lane) => Math.abs(lane - carState.offset) * 0.6);
+  for (const chunk of chunks.values()) {
+    for (const o of chunk.obstacles) {
+      const ahead = carState.z - o.z;
+      if (ahead < -2.5 || ahead > 24) {
+        continue;
+      }
+      const offset = roadOffset(o.x, o.z);
+      for (let i = 0; i < lanes.length; i++) {
+        const gap = 1.5 + o.r - Math.abs(lanes[i] - offset);
+        if (gap > 0) {
+          scores[i] += gap * (28 - ahead) * 0.15;
+        }
+      }
+    }
+  }
+  carState.target = lanes[scores.indexOf(Math.min(...scores))];
+}
+function updateCar(dt) {
+  chooseLane();
+  const diff = carState.target - carState.offset;
+  carState.offset += clamp(diff * 3, -8, 8) * dt;
+  carState.z -= carState.speed * dt;
+  const z = carState.z;
+  const x = roadX(z) + carState.offset;
+  car.position.set(x, groundHeight(x, z), z);
+  const slope = (roadX(z - 1) - roadX(z + 1)) / 2;
+  car.rotation.y = -Math.atan(slope) - clamp(diff * 0.08, -0.3, 0.3);
+  for (const wheel of wheels) {
+    wheel.rotation.x -= (carState.speed * dt) / 0.52;
+  }
+}
+// ============================================================
+// 21. CAMERA AND INPUT
+// ============================================================
+const view = {
+  mode: 'free',
+  yaw: 0,
+  pitch: 0.05,
+  dragging: false,
+  lastX: 0,
+  lastY: 0
+};
+const keys = {};
+let timeScale = 1;
+let paused = false;
+function lookToward(target) {
+  const dir = target.clone().sub(camera.position).normalize();
+  view.yaw = Math.atan2(-dir.x, -dir.z);
+  view.pitch = Math.asin(dir.y);
+  camera.rotation.set(view.pitch, view.yaw, 0, 'YXZ');
+}
+function setView(mode) {
+  const z = camera.position.z;
+  view.mode = mode;
+  if (mode === 'free') {
+    camera.position.set(roadX(z), 3.4, z);
+    lookToward(v3(roadX(z - 30), 6.5, z - 30));
+  } else if (mode === 'car') {
+    carState.z = z - 10;
+    camera.position.set(roadX(z), 4.5, z);
+  } else if (mode === 'top') {
+    view.mode = 'free';
+    camera.position.set(roadX(z), 55, z);
+    lookToward(v3(roadX(z - 35), 0, z - 35));
+  }
+}
+function updateCamera(dt) {
+  if (view.mode === 'free') {
+    const speed = (keys.ShiftLeft || keys.ShiftRight ? 35 : 12) * dt;
+    camera.rotation.set(view.pitch, view.yaw, 0, 'YXZ');
+    const forward = v3(0, 0, -1).applyEuler(camera.rotation);
+    const right = v3(1, 0, 0).applyEuler(camera.rotation);
+    if (keys.KeyW) camera.position.addScaledVector(forward, speed);
+    if (keys.KeyS) camera.position.addScaledVector(forward, -speed);
+    if (keys.KeyD) camera.position.addScaledVector(right, speed);
+    if (keys.KeyA) camera.position.addScaledVector(right, -speed);
+    if (keys.KeyE) camera.position.y += speed;
+    if (keys.KeyQ) camera.position.y -= speed;
+    const floor = groundHeight(camera.position.x, camera.position.z) + 0.8;
+    camera.position.y = Math.max(camera.position.y, floor);
+  } else if (view.mode === 'tour') {
+    const z = camera.position.z - 6.5 * dt * (paused ? 0 : 1);
+    camera.position.set(roadX(z), 4.2, z);
+    camera.lookAt(roadX(z - 18), 4.8, z - 18);
+  } else if (view.mode === 'car') {
+    const z = car.position.z + 10;
+    const x = lerp(car.position.x, roadX(z), 0.5);
+    camera.position.lerp(v3(x, car.position.y + 4.4, z), 1 - Math.exp(-dt * 7));
+    camera.lookAt(car.position.x, car.position.y + 2, car.position.z - 9);
+  }
+}
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'Digit1') setView('free');
+  if (e.code === 'Digit2') setView('tour');
+  if (e.code === 'Digit3') setView('car');
+  if (e.code === 'Digit4') setView('top');
+  if (e.code === 'KeyG') replayGrowth();
+  if (e.code === 'KeyL') nextSeason();
+  if (e.code === 'KeyP') paused = !paused;
+  if (e.code === 'BracketLeft') timeScale = Math.max(0.25, timeScale / 2);
+  if (e.code === 'BracketRight') timeScale = Math.min(8, timeScale * 2);
+  if (e.code === 'KeyH') {
+    const hud = document.getElementById('hud');
+    hud.style.display = hud.style.display === 'none' ? 'block' : 'none';
+  }
+});
+window.addEventListener('keyup', (e) => {
+  keys[e.code] = false;
+});
+window.addEventListener('blur', () => {
+  for (const code in keys) {
+    keys[code] = false;
+  }
+});
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  view.dragging = true;
+  view.lastX = e.clientX;
+  view.lastY = e.clientY;
+  if (view.mode !== 'free') {
+    const dir = v3(0, 0, -1).applyQuaternion(camera.quaternion);
+    lookToward(camera.position.clone().add(dir));
+    view.mode = 'free';
+  }
+});
+window.addEventListener('pointerup', () => {
+  view.dragging = false;
+});
+window.addEventListener('pointermove', (e) => {
+  if (!view.dragging) {
+    return;
+  }
+  view.yaw -= (e.clientX - view.lastX) * 0.0036;
+  view.pitch = clamp(view.pitch - (e.clientY - view.lastY) * 0.0036, -1.5, 1.5);
+  view.lastX = e.clientX;
+  view.lastY = e.clientY;
+});
+window.addEventListener('wheel', (e) => {
+  if (view.mode === 'free') {
+    const forward = v3(0, 0, -1).applyEuler(camera.rotation);
+    camera.position.addScaledVector(forward, -e.deltaY * 0.02);
+  }
+});
+// ============================================================
+// 22. COLOUR GRADE (no bloom)
+// ============================================================
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new OutputPass());
+const gradePass = new ShaderPass({
+  uniforms: {
+    tDiffuse: { value: null }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float lum = dot(c, vec3(0.299, 0.587, 0.114));
+      // Drain colour, but let the warm amber survive
+      float warm = smoothstep(0.12, 0.45, c.r - c.b);
+      c = mix(vec3(lum), c, mix(0.55, 1.0, warm));
+      c *= mix(vec3(0.93, 1.0, 1.03), vec3(1.05, 0.98, 0.9), warm);
+      c = mix(c, c * c * (3.0 - 2.0 * c), 0.25);
+      float d = distance(vUv, vec2(0.5));
+      c *= 1.0 - smoothstep(0.3, 0.82, d) * 0.72;
+      gl_FragColor = vec4(c, 1.0);
+    }
+  `
+});
+composer.addPass(gradePass);
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+// ============================================================
+// 23. MAIN LOOP
+// ============================================================
+const clock = new THREE.Clock();
+const statusLine = document.getElementById('status');
+const focus = new THREE.Vector3();
+let elapsed = 0;
+function animate() {
+  const realDt = Math.min(clock.getDelta(), 0.05);
+  const dt = paused ? 0 : realDt * timeScale;
+  elapsed += dt;
+  if (view.mode === 'car') {
+    updateCar(Math.min(dt, 0.1));
+  }
+  car.visible = view.mode === 'car';
+  updateCamera(realDt);
+  const focusZ = view.mode === 'car' ? carState.z : camera.position.z;
+  streamChunks(focusZ, 1);
+  updateGrowth(dt, focusZ);
+  updateDirt(Math.min(dt, 0.1));
+  updateMist(camera.position.z, elapsed);
+  camera.getWorldDirection(focus);
+  focus.multiplyScalar(30).add(camera.position);
+  focus.y = 0;
+  sunLight.target.position.copy(focus);
+  sunLight.position.copy(focus).addScaledVector(SUN_DIR, 200);
+  sky.position.copy(camera.position);
+  skyMaterial.uniforms.uTime.value = elapsed;
+  mistMaterial.uniforms.uTime.value = elapsed;
+  dustMaterial.uniforms.uTime.value = elapsed;
+  dustMaterial.uniforms.uCam.value.copy(camera.position);
+  const distance = Math.round(-camera.position.z);
+  statusLine.textContent = `Distance ${distance} m | ${season} | Speed x${timeScale}${paused ? ' (paused)' : ''}`;
+  composer.render();
+}
+function start() {
+  buildSharedAssets();
+  buildDust();
+  buildMist();
+  buildCar();
+  camera.position.set(roadX(0), 3.4, 0);
+  setView('free');
+  streamChunks(0, 4);
+  document.getElementById('loading').style.display = 'none';
+  clock.start();
+  renderer.setAnimationLoop(animate);
+}
+// Let the loading text appear before the heavy work
+setTimeout(start, 60);
+</script>
+</body>
+</html>
