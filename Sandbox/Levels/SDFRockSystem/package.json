@@ -1,0 +1,11 @@
+{
+  "name": "frontier-sdf-rock-system",
+  "private": true,
+  "version": "1.0.0",
+  "description": "SDF rock/cave/canyon terrain system — caves, gorges, arches, bridges, pathways and ice from one signed-distance field. Three.js is vendored; no dependencies to install.",
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8000 --bind 0.0.0.0",
+    "test": "node test/sdf.test.mjs"
+  }
+}
