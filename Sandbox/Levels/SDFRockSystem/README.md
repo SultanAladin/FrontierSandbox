@@ -94,6 +94,11 @@ python3 -m http.server 8000 --bind 0.0.0.0
   shell. Put it through the cave chambers (X ≈ 18…30).
 * **Camera tours** — Hero vista, Canyon floor, Across the bridge, Cave mouth,
   Inside the cave, Aerial.
+* **Cameras** — Orbit mode zooms **to your cursor** (smooth stop at the
+  1–420 m limits), double-click any rock face to move the focus point there,
+  and an **Unreal-style WASD fly camera** (`V` toggles, `Esc` exits): drag to
+  look, `WASD` + `Q`/`E` to move, `Shift` to boost, wheel sets fly speed.
+  Fly mode goes anywhere Orbit can't — right inside the cave.
 * **Export OBJ** — downloads the baked rock (and ice) mesh with vertex
   colours, ready to drop into Blender/Unity/Godot/Unreal as a starting asset.
   `world.field(x,y,z)` also works directly as **collision/query** in code:

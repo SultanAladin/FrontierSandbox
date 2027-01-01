@@ -33,11 +33,226 @@ camera.position.set(-58, 46, 72);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.06;
-controls.maxPolarAngle = 1.53;
-controls.minDistance = 2;
-controls.maxDistance = 280;
+controls.maxPolarAngle = 1.62;
+controls.minDistance = 1.0;
+controls.maxDistance = 420;
 controls.target.set(0, 9, -10);
 controls.autoRotateSpeed = 0.55;
+controls.screenSpacePanning = false; // pan slides along the ground plane, never dives under terrain
+// Zoom uses our own zoom-to-cursor handler (see cameras section below):
+// the scale factor is clamped BEFORE it is applied, so reaching the
+// min/max distance is a smooth stop instead of a jump.
+controls.enableZoom = false;
+const MIN_ZOOM = 1.0, MAX_ZOOM = 420;
+
+// ---------------------------------------------------------------- cameras
+// Orbit (drag / pan / zoom-to-cursor / double-click focus) plus an
+// Unreal-style WASD fly camera. Toggle with the CAMERA buttons, V, or Esc.
+const raycaster = new THREE.Raycaster();
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpC = new THREE.Vector3();
+const UP_VEC = new THREE.Vector3(0, 1, 0);
+const cvs = renderer.domElement;
+
+const fly = {
+  mode: "orbit",
+  yaw: 0, pitch: 0,
+  vel: new THREE.Vector3(),
+  keys: new Set(),
+  speedMul: 1, baseSpeed: 16,
+  lookId: null, lastLook: null, lastMid: null, lastPinch: 0,
+  orbitDist: 100,
+};
+const pointers = new Map();
+
+// Zoom toward the point under the cursor: camera and target both move
+// toward that point by the same fraction, so the point stays under the
+// cursor, the view direction is unchanged, and the radius scales by s.
+// s is clamped against MIN_ZOOM/MAX_ZOOM BEFORE applying — hitting a
+// limit is a smooth stop, never a jump.
+function applyZoomToPoint(s, cx, cy) {
+  const r0 = camera.position.distanceTo(controls.target);
+  if (r0 < 1e-4) return;
+  const ndc = new THREE.Vector2((cx / innerWidth) * 2 - 1, -(cy / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const n = camera.getWorldDirection(tmpA);
+  const denom = raycaster.ray.direction.dot(n);
+  const P = tmpB.copy(controls.target);
+  if (Math.abs(denom) > 1e-4) {
+    const t = tmpC.copy(controls.target).sub(camera.position).dot(n) / denom;
+    if (t > 0) P.copy(raycaster.ray.origin).addScaledVector(raycaster.ray.direction, t);
+  }
+  let r1 = clamp(r0 * s, MIN_ZOOM, MAX_ZOOM);
+  if (s < 1) r1 = Math.min(r1, r0);       // zooming in never reverses (e.g. focus < MIN_ZOOM away)
+  else if (s > 1) r1 = Math.max(r1, r0);  // same for zooming out past MAX_ZOOM
+  const f = 1 - r1 / r0;
+  if (!f) return;
+  camera.position.addScaledVector(tmpC.copy(P).sub(camera.position), f);
+  controls.target.addScaledVector(tmpC.copy(P).sub(controls.target), f);
+  flyAnim = null;
+}
+
+function syncCamUI() {
+  $("camOrbitBtn").classList.toggle("active", fly.mode === "orbit");
+  $("camFlyBtn").classList.toggle("active", fly.mode === "fly");
+  $("hint").innerHTML = fly.mode === "fly"
+    ? "<b>WASD</b> fly · <b>Q/E</b> down/up · <b>Shift</b> boost · <b>wheel</b> speed · <b>drag</b> look · <b>Esc</b> orbit"
+    : "<b>Drag</b> orbit · <b>wheel</b> zoom to cursor · <b>right-drag</b> pan · <b>double-click</b> focus · <b>V</b> fly cam";
+  $("flySpeedOut").textContent = "×" + fly.speedMul.toFixed(1);
+}
+
+function setCamMode(mode) {
+  if (mode === fly.mode) { syncCamUI(); return; }
+  if (mode === "fly") {
+    flyAnim = null;
+    fly.orbitDist = camera.position.distanceTo(controls.target);
+    camera.getWorldDirection(tmpA);
+    fly.pitch = Math.asin(clamp(tmpA.y, -1, 1));
+    fly.yaw = Math.atan2(-tmpA.x, -tmpA.z);
+    camera.rotation.order = "YXZ";
+    camera.rotation.set(fly.pitch, fly.yaw, 0);
+    fly.vel.set(0, 0, 0);
+    fly.keys.clear();
+    controls.enabled = false;
+    controls.autoRotate = false;
+    fly.mode = "fly";
+    cvs.style.cursor = "crosshair";
+  } else {
+    fly.mode = "orbit";
+    fly.keys.clear();
+    fly.vel.set(0, 0, 0);
+    fly.lookId = null; fly.lastMid = null; fly.lastPinch = 0;
+    controls.enabled = pointers.size < 2;
+    camera.getWorldDirection(tmpA);
+    const d = clamp(fly.orbitDist || 60, 6, 160);
+    controls.target.copy(camera.position).addScaledVector(tmpA, d);
+    controls.autoRotate = $("orbitCheck").checked;
+    cvs.style.cursor = "";
+  }
+  syncCamUI();
+}
+
+const wishDir = new THREE.Vector3(), wishVel = new THREE.Vector3();
+function updateFly(dt) {
+  const k = fly.keys;
+  const f = ((k.has("KeyW") || k.has("ArrowUp")) ? 1 : 0) - ((k.has("KeyS") || k.has("ArrowDown")) ? 1 : 0);
+  const r = ((k.has("KeyD") || k.has("ArrowRight")) ? 1 : 0) - ((k.has("KeyA") || k.has("ArrowLeft")) ? 1 : 0);
+  const u = ((k.has("KeyE") || k.has("Space")) ? 1 : 0) -
+            ((k.has("KeyQ") || k.has("KeyC") || k.has("ControlLeft") || k.has("ControlRight")) ? 1 : 0);
+  camera.getWorldDirection(tmpA);
+  tmpB.crossVectors(tmpA, UP_VEC);
+  if (tmpB.lengthSq() < 1e-6) tmpB.set(1, 0, 0); else tmpB.normalize();
+  wishDir.set(0, 0, 0).addScaledVector(tmpA, f).addScaledVector(tmpB, r);
+  wishDir.y += u;
+  if (wishDir.lengthSq() > 1) wishDir.normalize();
+  const boost = (k.has("ShiftLeft") || k.has("ShiftRight")) ? 3.2 : 1;
+  wishVel.copy(wishDir).multiplyScalar(fly.baseSpeed * fly.speedMul * boost);
+  fly.vel.lerp(wishVel, 1 - Math.exp(-dt * 7)); // smooth UE-style acceleration
+  camera.position.addScaledVector(fly.vel, dt);
+  camera.rotation.set(fly.pitch, fly.yaw, 0);
+}
+
+// wheel: zoom-to-cursor in orbit mode, fly-speed in fly mode
+cvs.addEventListener("wheel", (e) => {
+  const dy = e.deltaY * (e.deltaMode === 1 ? 16 : 1); // normalize line-mode wheels
+  if (fly.mode === "fly") {
+    e.preventDefault();
+    fly.speedMul = clamp(fly.speedMul * Math.exp(-dy * 0.0012), 0.08, 10);
+    syncCamUI();
+  } else {
+    e.preventDefault();
+    applyZoomToPoint(clamp(Math.exp(dy * 0.0012), 0.6, 1.7), e.clientX, e.clientY);
+  }
+}, { passive: false });
+cvs.addEventListener("contextmenu", (e) => e.preventDefault()); // RMB look in fly mode
+
+function ptrMidpoint() {
+  const pts = [...pointers.values()];
+  return {
+    x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2,
+    dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+  };
+}
+cvs.addEventListener("pointerdown", (e) => {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+  if (fly.mode === "fly") {
+    if (pointers.size === 1 && (e.pointerType === "touch" || e.button === 0 || e.button === 2)) {
+      fly.lookId = e.pointerId;
+      fly.lastLook = { x: e.clientX, y: e.clientY };
+    } else if (pointers.size === 2) {
+      fly.lookId = null;
+      fly.lastMid = ptrMidpoint();
+    }
+  } else if (pointers.size === 2 && e.pointerType !== "mouse") {
+    controls.enabled = false; // pinch-zoom is handled below
+    const m = ptrMidpoint();
+    fly.lastMid = m; fly.lastPinch = m.dist;
+  }
+});
+cvs.addEventListener("pointermove", (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  p.x = e.clientX; p.y = e.clientY;
+  if (fly.mode === "fly") {
+    if (fly.lookId === e.pointerId && pointers.size === 1 && fly.lastLook) {
+      const dx = e.clientX - fly.lastLook.x, dy = e.clientY - fly.lastLook.y;
+      fly.lastLook = { x: e.clientX, y: e.clientY };
+      fly.yaw -= dx * 0.0026;
+      fly.pitch = clamp(fly.pitch - dy * 0.0026, -1.54, 1.54);
+      camera.rotation.set(fly.pitch, fly.yaw, 0);
+    } else if (pointers.size === 2 && fly.lastMid) {
+      // two-finger drag: push forward/back + strafe
+      const m = ptrMidpoint();
+      const dx = m.x - fly.lastMid.x, dy = m.y - fly.lastMid.y;
+      fly.lastMid = m;
+      camera.getWorldDirection(tmpA);
+      tmpB.crossVectors(tmpA, UP_VEC).normalize();
+      camera.position.addScaledVector(tmpA, -dy * 0.07).addScaledVector(tmpB, dx * 0.07);
+    }
+  } else if (pointers.size === 2 && fly.lastMid && e.pointerType !== "mouse") {
+    // pinch zoom toward the pinch midpoint
+    const m = ptrMidpoint();
+    if (fly.lastPinch > 0 && m.dist > 0) applyZoomToPoint(clamp(fly.lastPinch / m.dist, 0.85, 1.18), m.x, m.y);
+    fly.lastMid = m; fly.lastPinch = m.dist;
+  }
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (fly.lookId === e.pointerId) fly.lookId = null;
+  if (pointers.size < 2) {
+    fly.lastMid = null; fly.lastPinch = 0;
+    if (fly.mode === "orbit") controls.enabled = true;
+  }
+}
+cvs.addEventListener("pointerup", endPointer);
+cvs.addEventListener("pointercancel", endPointer);
+
+const isEditableTarget = (t) =>
+  t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
+addEventListener("keydown", (e) => {
+  if (isEditableTarget(e.target)) return; // never steal keys from sliders/inputs
+  if (e.code === "Escape" && fly.mode === "fly") { setCamMode("orbit"); return; }
+  if (e.code === "KeyV" && !e.repeat) { setCamMode(fly.mode === "fly" ? "orbit" : "fly"); return; }
+  if (fly.mode !== "fly") return;
+  if (e.code === "Space") e.preventDefault(); // Space = fly up, not button activation
+  fly.keys.add(e.code);
+});
+addEventListener("keyup", (e) => fly.keys.delete(e.code));
+addEventListener("blur", () => fly.keys.clear());
+
+$("camOrbitBtn").addEventListener("click", (e) => { setCamMode("orbit"); e.currentTarget.blur(); });
+$("camFlyBtn").addEventListener("click", (e) => { setCamMode("fly"); e.currentTarget.blur(); });
+
+// double-click a rock face to move the orbit focus point there
+cvs.addEventListener("dblclick", (e) => {
+  if (fly.mode !== "orbit" || !rockMesh) return;
+  const ndc = new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects([rockMesh, iceMesh].filter(Boolean), false);
+  if (hits.length) { flyAnim = null; controls.target.copy(hits[0].point); }
+});
+
+syncCamUI();
 
 // sky dome: gradient + sun glow
 const skyUniforms = {
@@ -438,6 +653,7 @@ function viewPoints(name) {
 }
 function flyToView(name, instant = false) {
   if (!world) return;
+  if (fly.mode === "fly") setCamMode("orbit"); // camera tours are orbit moves
   const v = viewPoints(name);
   document.querySelectorAll("#tours button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   if (instant) {
@@ -521,14 +737,18 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
 
-  if (flyAnim) {
-    const k = clamp((performance.now() - flyAnim.t0) / flyAnim.dur, 0, 1);
-    const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
-    camera.position.lerpVectors(flyAnim.p0, flyAnim.p1, e);
-    controls.target.lerpVectors(flyAnim.t0v, flyAnim.t1v, e);
-    if (k >= 1) flyAnim = null;
+  if (fly.mode === "fly") {
+    updateFly(dt);
+  } else {
+    if (flyAnim) {
+      const k = clamp((performance.now() - flyAnim.t0) / flyAnim.dur, 0, 1);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      camera.position.lerpVectors(flyAnim.p0, flyAnim.p1, e);
+      controls.target.lerpVectors(flyAnim.t0v, flyAnim.t1v, e);
+      if (k >= 1) flyAnim = null;
+    }
+    controls.update();
   }
-  controls.update();
 
   // scroll river flow (frozen in the ice preset)
   if (world && world.opts.climate !== "ice") flowTex.offset.y -= dt * 0.32;

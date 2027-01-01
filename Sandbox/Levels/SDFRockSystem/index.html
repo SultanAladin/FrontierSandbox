@@ -53,6 +53,7 @@
   .btn.primary:hover{background:#f2b264}
   .btnrow{display:flex;gap:8px;margin-top:8px}
   .btnrow .btn{flex:1;font-size:12px;padding:8px 6px}
+  .btn.active{border-color:var(--accent);background:rgba(232,163,76,.18)}
   .btn:disabled{opacity:.45;cursor:wait}
   #stats{margin-top:12px;font-size:11.5px;line-height:1.6;color:var(--dim);
     border-top:1px solid var(--panel-brd);padding-top:10px;font-variant-numeric:tabular-nums}
@@ -112,7 +113,7 @@
      <i>formations.ts</i> rocks as merged solid instead of loose chunks.</p>
 </header>
 
-<div id="hint" class="glass"><b>Drag</b> orbit · <b>wheel</b> zoom · <b>right-drag</b> pan</div>
+<div id="hint" class="glass"><b>Drag</b> orbit · <b>wheel</b> zoom to cursor · <b>right-drag</b> pan · <b>double-click</b> focus · <b>V</b> fly cam</div>
 
 <aside id="panel" class="glass">
   <h2>PRESET WORLD</h2>
@@ -142,6 +143,18 @@
   <div class="row"><label>Slice plane X <output id="sliceOut"></output></label>
     <input type="range" id="sliceRange" min="-44" max="44" step="0.5" value="44">
     <div class="checks" style="margin-top:2px"><label><input type="checkbox" id="sliceCheck"> Enable slice</label></div></div>
+
+  <h2 style="margin-top:16px">CAMERA</h2>
+  <div class="btnrow" style="margin-top:0">
+    <button class="btn" id="camOrbitBtn">◎ Orbit</button>
+    <button class="btn" id="camFlyBtn">Unreal fly · WASD</button>
+  </div>
+  <div style="font-size:11px;color:var(--dim);margin-top:6px;line-height:1.55">
+    Fly: <b style="color:var(--txt)">drag</b> look · <b style="color:var(--txt)">WASD</b> move ·
+    <b style="color:var(--txt)">Q/E</b> down/up · <b style="color:var(--txt)">Shift</b> boost ·
+    <b style="color:var(--txt)">wheel</b> speed <span id="flySpeedOut" style="color:var(--accent);font-weight:700">×1.0</span><br>
+    Orbit: wheel zooms to cursor · double-click rock to focus · <b style="color:var(--txt)">V</b> toggles fly · <b style="color:var(--txt)">Esc</b> exits fly
+  </div>
 
   <h2 style="margin-top:16px">QUALITY &amp; VIEW</h2>
   <div class="row"><label>Mesh resolution</label>
