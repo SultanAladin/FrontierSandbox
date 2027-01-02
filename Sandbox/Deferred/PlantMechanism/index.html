@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Vine-Flower Editor</title>
+<style>
+ body{margin:0;overflow:hidden;background:#06140f;font:12px system-ui;color:#dfe}
+ #ui{position:fixed;top:0;right:0;width:250px;height:100%;overflow:auto;background:#0a1c17ee;padding:10px;box-sizing:border-box}
+ #ui h3{margin:12px 0 4px;color:#f7a;font-size:13px}
+ label{display:flex;justify-content:space-between;align-items:center;margin:3px 0}
+ input[type=range]{width:120px}
+ button,select{background:#1d4034;color:#dfe;border:1px solid #487;border-radius:4px;padding:5px;margin:2px;cursor:pointer}
+ button.on{background:#a2377f}
+ #info{position:fixed;left:10px;top:10px;background:#0008;padding:8px;border-radius:6px;pointer-events:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="info">Drag a ball to move it (wheel while dragging = height)<br>
+Drag empty space = orbit, wheel = zoom<br>Status: <b id="status"></b></div>
+<div id="ui"></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const UP=V(0,1,0), clamp=THREE.MathUtils.clamp, smooth=THREE.MathUtils.smoothstep, lerp=THREE.MathUtils.lerp;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const ease=x=>x*x*(3-2*x);
+const damp=(k,dt)=>1-Math.exp(-k*dt);
+const P={maxLen:30,thick:.42,speed:7,agility:1.7,bend:1,bends:1,sway:1.1,idle:.9,follow:6,
+ size:1.15,petals:6,petalLen:3.6,open:.95,tongue:9,leaves:11,leafSize:1,stemLeaves:7,
+ armLen:16,armBend:1,armSpread:2.5,armCurve:1,armRate:1,
+ rootThick:.5,rootHeight:4.5,twist:1,dive:.7,crink:1,linkChance:.6,rootDensity:.4,hunters:3,huntSpeed:5,arc:.9,
+ inner:'#3a0638',tip:'#f23cc8',stalk:'#2f6a2c',leaf:'#3f8f35',rootCol:'#6a4a30',tongueCol:'#5f8dff',
+ after:'eat',auto:true};
+// ---------- scene ----------
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color('#0b2a22');scene.fog=new THREE.FogExp2('#0b2a22',.013);
+const camera=new THREE.PerspectiveCamera(50,innerWidth/innerHeight,.1,300);camera.position.set(10,16,34);
+const controls=new OrbitControls(camera,renderer.domElement);controls.target.set(0,4,2);controls.maxPolarAngle=1.5;
+scene.add(new THREE.HemisphereLight('#cfffea','#263a1a',2));
+const sun=new THREE.DirectionalLight('#fff0dd',2.5);sun.position.set(8,20,12);scene.add(sun);
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+const mat=(c,o={})=>new THREE.MeshStandardMaterial({color:c,roughness:.6,...o});
+// ---------- terrain ----------
+const hill=(x,z)=>Math.sin(x*.22)*Math.cos(z*.19)*1.1+Math.sin(x*.61+z*.43)*.3;
+const rocks=[[6,3,2.2],[-7,2,2.8],[-3,-7,2],[8,-6,3],[2,11,1.5],[-10,-8,2.5]];
+function surf(x,z){
+ let h=hill(x,z);
+ for(const [rx,rz,r] of rocks){const d=(x-rx)**2+(z-rz)**2;
+  if(d<r*r)h=Math.max(h,hill(rx,rz)-.3+Math.sqrt(r*r-d)*.85);}
+ return h;
+}
+const tg=new THREE.PlaneGeometry(90,90,260,260);tg.rotateX(-Math.PI/2);
+{const p=tg.attributes.position,col=[],c=new THREE.Color();
+ for(let i=0;i<p.count;i++){const x=p.getX(i),z=p.getZ(i),y=surf(x,z);p.setY(i,y);
+  if(y>hill(x,z)+.05)c.set('#46544e');else c.setHSL(.27+Math.sin(x*1.7)*.02,.5,.13+Math.random()*.04);
+  col.push(c.r,c.g,c.b);}
+ tg.setAttribute('color',new THREE.Float32BufferAttribute(col,3));tg.computeVertexNormals();}
+const ground=new THREE.Mesh(tg,mat('#fff',{vertexColors:true,roughness:.95}));scene.add(ground);
+{const m=new THREE.InstancedMesh(new THREE.ConeGeometry(.05,.5,3),mat('#3f8a2e'),4000),d=new THREE.Object3D();
+ for(let i=0;i<4000;i++){const x=rand(-35,35),z=rand(-35,35);d.position.set(x,surf(x,z)+.2,z);
+  d.rotation.set(rand(-.3,.3),rand(0,6),rand(-.3,.3));d.scale.setScalar(rand(.5,1.4));d.updateMatrix();m.setMatrixAt(i,d.matrix);}
+ scene.add(m);}
+// ---------- tube mesh ----------
+class Tube{
+ constructor(n,m,material){
+  this.n=n;this.m=m;this.pos=new Float32Array(n*(m+1)*3);this.nor=new Float32Array(n*(m+1)*3);
+  const idx=[];
+  for(let i=0;i<n-1;i++)for(let j=0;j<m;j++){const a=i*(m+1)+j,b=a+m+1;idx.push(a,a+1,b,b,a+1,b+1);}
+  const g=new THREE.BufferGeometry();g.setIndex(idx);
+  g.setAttribute('position',new THREE.BufferAttribute(this.pos,3));
+  g.setAttribute('normal',new THREE.BufferAttribute(this.nor,3));
+  this.mesh=new THREE.Mesh(g,material);this.mesh.frustumCulled=false;scene.add(this.mesh);
+  this.N=Array.from({length:n},()=>V());this.T=Array.from({length:n},()=>V());
+ }
+ update(pts,radius){
+  const nn=V(1,0,0),b=V(),d=V(),t=V(0,1,0);let k=0;
+  for(let i=0;i<this.n;i++){
+   d.subVectors(pts[Math.min(i+1,this.n-1)],pts[Math.max(i-1,0)]);
+   if(d.lengthSq()>1e-10)t.copy(d).normalize();
+   nn.addScaledVector(t,-nn.dot(t));
+   if(nn.lengthSq()<1e-6)nn.set(0,0,1).addScaledVector(t,-t.z);
+   nn.normalize();b.crossVectors(t,nn);this.N[i].copy(nn);this.T[i].copy(t);
+   const r=radius(i/(this.n-1),i);
+   for(let j=0;j<=this.m;j++){const a=j/this.m*Math.PI*2;
+    d.copy(nn).multiplyScalar(Math.cos(a)).addScaledVector(b,Math.sin(a));
+    this.nor.set([d.x,d.y,d.z],k);
+    this.pos.set([pts[i].x+d.x*r,pts[i].y+d.y*r,pts[i].z+d.z*r],k);k+=3;}
+  }
+  const g=this.mesh.geometry;g.attributes.position.needsUpdate=g.attributes.normal.needsUpdate=true;
+ }
+ dispose(){scene.remove(this.mesh);this.mesh.geometry.dispose();}
+}
+const points=n=>Array.from({length:n},()=>V());
+function bez(out,a,b,c,d,t){const s=1-t;return out.set(0,0,0).addScaledVector(a,s*s*s)
+ .addScaledVector(b,3*s*s*t).addScaledVector(c,3*s*t*t).addScaledVector(d,t*t*t);}
+const stalkMat=mat(P.stalk),rootMat=mat(P.rootCol,{roughness:.95}),
+ tongueMat=mat(P.tongueCol,{emissive:P.tongueCol,emissiveIntensity:.5,roughness:.25}),
+ podMat=mat('#e27bff',{emissive:'#b040ff',emissiveIntensity:.9}),
+ thornMat=mat('#b7c98a'),toothMat=mat('#fff3d8'),
+ leafMat=mat(P.leaf,{vertexColors:true,side:THREE.DoubleSide,roughness:.75}),
+ petalMat=mat('#fff',{side:THREE.DoubleSide,roughness:.55,emissive:'#fff',emissiveIntensity:.2});
+// ---------- crooked root branches (they only head toward the ball) ----------
+const base=V();let hunters=[];
+const RS=.2,HS=.22,CAP=420;
+const turnTo=(a,b)=>Math.atan2(Math.sin(b-a),Math.cos(b-a));
+const knotty=(s,seed)=>1+.18*Math.sin(s*3.5+seed)+.12*Math.sin(s*9+seed*3);
+const jag=()=>V(rand(-1,1),rand(-1,1),rand(-1,1));
+function resample(raw,step){
+ const out=[raw[0].clone()];let last=raw[0].clone();
+ for(let i=1;i<raw.length;i++){
+  let d=last.distanceTo(raw[i]);
+  while(d>=step){last=last.clone().lerp(raw[i],step/d);out.push(last);d=last.distanceTo(raw[i]);}
+ }
+ while(out.length<5)out.push(raw[raw.length-1].clone());
+ return out;
+}
+// side branch; aloft = stays up in the air instead of arching back into the soil
+function makeRoot(start,heading,len,aloft=false){
+ const raw=[start.clone()],p=start.clone(),off=start.y-surf(start.x,start.z);
+ let a=heading,kink=0,next=rand(.4,1.4),phase=rand(0,.5),freq=rand(.7,1.1);
+ let k0=V(),k1=jag(),ks=0,ke=rand(.35,.8);
+ const seed=rand(0,9),tw=rand(1.6,2.6)*(Math.random()<.5?-1:1),rise=rand(-.2,.7),size=Math.min(1,len/6);
+ for(let s=RS;s<len+RS;s+=RS){
+  if(s>next){kink=rand(-.9,.9)*P.crink;next=s+rand(.5,1.5);}
+  kink*=.88;
+  a+=turnTo(a,heading)*.12+kink*.1;
+  const step=a+kink*.6+rand(-.3,.3)*P.crink;
+  p.x+=Math.cos(step)*RS;p.z+=Math.sin(step)*RS;
+  phase+=freq*RS;
+  const w=Math.sin(phase);
+  const wave=aloft?off+s*rise+w*.5:w>0?w*P.rootHeight*size:w*P.dive;
+  const h=lerp(off,wave,smooth(s,0,aloft?1:2));
+  const air=clamp(h/1.5,0,1),fade=smooth(s,0,1);
+  if(s>ke){k0=k1;k1=jag();ks=ke;ke=s+rand(.35,.8);}
+  const k=k0.clone().lerp(k1,clamp((s-ks)/(ke-ks),0,1)).multiplyScalar(P.crink*(.12+.3*air)*fade);
+  const lat=Math.sin(s*tw+seed)*.5*P.twist*air*fade,vert=Math.cos(s*tw+seed)*.5*P.twist*air*fade;
+  raw.push(V(p.x-Math.sin(a)*lat+k.x,surf(p.x,p.z)+h+vert+k.y,p.z+Math.cos(a)*lat+k.z));
+ }
+ return resample(raw,RS);
+}
+// draw only the grown part of a path; points already laid down never move
+function drawGrown(tube,path,len,step,radius){
+ const count=Math.min(path.length,Math.floor(len/step)+1);
+ const pts=Array.from({length:tube.n},(_,i)=>path[Math.min(i,count-1)]);
+ tube.update(pts,(u,i)=>i<count-1?radius(i*step):0);
+}
+const dropShoot=s=>{s.dead=true;s.tube.dispose();s.twigs.forEach(w=>w.tube.dispose());};
+function buildHunters(){
+ hunters.forEach(h=>h.shoots.forEach(dropShoot));
+ hunters=Array.from({length:P.hunters},(_,i)=>({shoots:[],active:null,acc:0,back:0,wait:i*.3,kink:0,
+  lane:P.hunters>1?i/(P.hunters-1)*2-1:0,side:i%2?-1:1,seed:rand(0,9)}));
+}
+// average growth steps between Y splits gets longer as density drops
+const splitGap=(a,b)=>rand(a,b)/Math.max(.1,P.rootDensity);
+function sprout(h,goal){
+ let best=base.clone().setY(base.y-.2),parent=null,pi=0,s0=0,score=best.distanceTo(goal);
+ for(const s of h.shoots){
+  const last=s.coil?s.coil.from:s.pts.length;
+  for(let i=4;i<last;i+=3){
+   const q=s.pts[i].distanceTo(goal)+(s.s0+i*HS)*.1;
+   if(q<score){score=q;best=s.pts[i].clone();parent=s;pi=i;s0=s.s0+i*HS;}
+  }
+ }
+ const heading=Math.atan2(goal.z-best.z,goal.x-best.x)+h.lane*.4+rand(-.15,.15);
+ const shoot={pts:[best],queue:[],g:best.clone(),steps:0,k:V(),kt:V(),parent,pi,s0,heading,done:false,
+  coil:null,twigs:[],nextTwig:splitGap(6,12),key:'',dead:false,
+  off:best.y-surf(best.x,best.z),tube:new Tube(CAP,8,rootMat)};
+ h.shoots.push(shoot);h.active=shoot;
+}
+const addTwig=(sh,o)=>{const w={len:.001,drawn:'',tube:new Tube(o.path.length,7,rootMat),...o};sh.twigs.push(w);return w;};
+// join this root to a neighbouring one to form a junction
+function tryLink(h,sh,q,at){
+ if(Math.random()>P.linkChance*P.rootDensity)return;
+ for(const other of hunters){
+  if(other===h)continue;
+  for(const o of other.shoots)for(let i=6;i<o.pts.length;i+=4){
+   const b=o.pts[i],d=q.distanceTo(b);
+   if(d<1||d>4)continue;
+   const n=Math.ceil(d/.5),perp=V(q.z-b.z,0,b.x-q.x).normalize(),seed=rand(0,9),high=rand(.3,1.4);
+   const raw=Array.from({length:n+1},(_,k)=>{
+    const u=k/n,env=Math.sin(Math.PI*u),p=q.clone().lerp(b,u);
+    p.addScaledVector(perp,(Math.sin(u*7+seed)*.4*P.twist+rand(-.25,.25)*P.crink)*env);
+    p.y+=(high+Math.cos(u*9+seed)*.3*P.twist+rand(-.2,.2)*P.crink)*env;return p;});
+   addTwig(sh,{path:resample(raw,RS),at,other:o,oi:i,scale:.4});
+   return;
+  }
+ }
+}
+
+function growStep(h,sh,prey){
+ if(sh.coil){
+  if(sh.coil.queue.length)sh.pts.push(sh.coil.queue.shift());
+  return;
+ }
+ if(sh.queue.length){sh.pts.push(sh.queue.shift());return;}
+ if(sh.done||!prey)return;
+ const p=sh.pts[sh.pts.length-1],g=sh.g;
+ const dx=prey.position.x-g.x,dz=prey.position.z-g.z,d=Math.hypot(dx,dz)||.001;
+ if(d<1.5&&prey!==drag){
+  const c=prey.position.clone(),a0=Math.atan2(p.z-c.z,p.x-c.x),queue=[],r0=Math.max(Math.hypot(p.x-c.x,p.z-c.z),.9);
+  const n=Math.min(60,CAP-sh.pts.length);
+  for(let i=1;i<=n;i++){
+   const k=i/n,a=a0+h.side*k*Math.PI*2.4,r=lerp(r0,.85,ease(Math.min(1,k*3)));
+   const q=V(c.x+Math.cos(a)*r,c.y-.55+k*1.1+h.lane*.15,c.z+Math.sin(a)*r);
+   q.y=lerp(p.y,q.y,ease(Math.min(1,k*3)));queue.push(q);
+  }
+  sh.coil={c,queue,from:sh.pts.length};return;
+ }
+ // each strand takes its own lane, and all lanes close in on the ball
+ const lane=h.lane*Math.min(3,d*.25);
+ const want=Math.atan2(dz+dx/d*lane,dx-dz/d*lane);
+ sh.heading+=clamp(turnTo(sh.heading,want),-.12,.12);
+ const i=++sh.steps,s=sh.s0+i*HS,near=clamp(d/5,0,1);
+ if(Math.random()<.2)h.kink=rand(-1,1)*P.crink;
+ h.kink*=.85;
+ const a=sh.heading+(Math.sin(s*.7+h.seed)*.6+h.kink*.8+rand(-.3,.3)*P.crink)*near;
+ g.x+=Math.cos(a)*HS;g.z+=Math.sin(a)*HS;
+ const w=Math.sin(i*HS*.85+h.seed);
+ const wave=(w>0?w*P.arc*P.rootHeight*.8:w*P.dive)*clamp(d/4,0,1);
+ const height=lerp(sh.off,wave,smooth(i,0,10)),air=clamp(height/1.5,0,1)*near;
+ if(i%3===0)sh.kt.copy(jag());
+ sh.k.lerp(sh.kt,.45);
+ const lat=Math.sin(s*2.1+h.seed)*.5*P.twist*air,vert=Math.cos(s*2.1+h.seed)*.5*P.twist*air;
+ const q=V(g.x-Math.sin(a)*lat,surf(g.x,g.z)+height+vert,g.z+Math.cos(a)*lat)
+  .addScaledVector(sh.k,P.crink*.35*near*smooth(i,0,6));
+ const n=Math.max(1,Math.ceil(p.distanceTo(q)/HS));
+ for(let j=1;j<=n;j++)sh.queue.push(p.clone().lerp(q,j/n));
+ if(P.rootDensity>0&&i>sh.nextTwig&&d>3){                 // Y split, angled toward the ball
+  sh.nextTwig=i+splitGap(8,15);
+  const at=(sh.pts.length+sh.queue.length-1)*HS,side=Math.random()<.5?-1:1;
+  const path=makeRoot(q,want+side*rand(.35,.75),Math.min(rand(1.5,4),d*.6),height>1);
+  const twig=addTwig(sh,{path,at,scale:.6});
+  if(Math.random()<.5*P.rootDensity){                     // the branch forks again
+   const j=Math.floor(path.length*.5);
+   addTwig(sh,{path:makeRoot(path[j],want-side*rand(.2,.6),rand(1,2.2),path[j].y-surf(path[j].x,path[j].z)>1),
+    at,after:twig,need:j*RS,scale:.4});
+  }
+  tryLink(h,sh,q,at);
+ }
+ sh.pts.push(sh.queue.shift());
+ if(sh.pts.length+sh.queue.length>=CAP-20)sh.done=true;
+}
+function updateHunters(dt,prey){
+ for(const h of hunters){
+  h.wait-=dt;h.acc+=dt*P.huntSpeed;h.back+=dt*P.huntSpeed*2;
+  if(calledBack)h.active=null;
+  let a=h.active;
+  if(a?.coil&&(!prey||held||prey.position.distanceTo(a.coil.c)>.5)){
+   a.coil.queue.length=0;
+   if(h.acc>=HS*.3&&a.pts.length>a.coil.from){a.pts.pop();h.acc=0;}
+   if(a.pts.length<=a.coil.from){a.coil=null;a.done=true;}
+  }else{
+   while(h.acc>=HS){h.acc-=HS;if(a&&a.pts.length<CAP)growStep(h,a,held?null:prey);}
+  }
+  if(prey&&!held&&prey!==drag&&age>1&&h.wait<=0&&!a?.coil){
+   const g=a?.g;
+   const lost=!a||a.done||(Math.hypot(prey.position.x-g.x,prey.position.z-g.z)>3&&
+    Math.abs(turnTo(a.heading,Math.atan2(prey.position.z-g.z,prey.position.x-g.x)))>1.3);
+   if(lost){sprout(h,prey.position);h.wait=1.2;}
+  }
+  // anything no longer leading to the ball pulls back to where it is still needed
+  const steps=Math.floor(h.back/HS);h.back-=steps*HS;
+  for(let k=h.shoots.length-1;k>=0;k--){
+   const s=h.shoots[k];if(s===h.active)continue;
+   s.queue.length=0;s.coil=null;
+   const kids=h.shoots.filter(c=>c.parent===s),keep=Math.max(0,...kids.map(c=>c.pi));
+   for(let i=0;i<steps&&s.pts.length-1>keep;i++)s.pts.pop();
+   if(!kids.length&&s.pts.length<=1){dropShoot(s);h.shoots.splice(k,1);}
+  }
+  for(const s of h.shoots){
+   const end=s.s0+(s.pts.length-1)*HS;
+   const keep=Math.max(0,...h.shoots.filter(c=>c.parent===s).map(c=>c.pi))*HS;
+   const thickAt=d=>P.rootThick/(1+d*.04);
+   const key=s.pts.length+'/'+keep+'/'+P.rootThick;
+   if(s.key!==key){s.key=key;
+    drawGrown(s.tube,s.pts,(s.pts.length-1)*HS,HS,d=>{
+     const along=s.s0+d;
+     return thickAt(along)*knotty(along,h.seed)*(d<=keep?1:clamp((end-along)/3,.15,1));});
+   }
+   for(let i=s.twigs.length-1;i>=0;i--){
+    const w=s.twigs[i],grown=(s.pts.length-1)*HS;
+    if((s!==h.active&&w.at>grown+.01)||(w.other&&(w.other.dead||w.other.pts.length-1<w.oi))){
+     w.tube.dispose();s.twigs.splice(i,1);}
+   }
+   for(const w of s.twigs){
+    if((s.pts.length-1)*HS<w.at||(w.after&&w.after.len<w.need))continue;
+    const total=(w.path.length-1)*RS;
+    w.len=Math.min(total,w.len+dt*P.huntSpeed*.6);
+    const wk=w.len+'/'+P.rootThick;
+    if(w.drawn===wk)continue;
+    w.drawn=wk;
+    const taper=w.other?.3:.85;
+    drawGrown(w.tube,w.path,w.len,RS,d=>thickAt(s.s0+w.at)*w.scale*(1-taper*d/total)*knotty(d,h.seed));
+   }
+  }
+ }
+}
+// ---------- flower head ----------
+const head=new THREE.Group();scene.add(head);let petals=[],teeth=[];
+function petalTexture(){
+ const c=document.createElement('canvas');c.width=256;c.height=512;const x=c.getContext('2d');
+ const g=x.createLinearGradient(0,512,0,0);g.addColorStop(0,P.inner);g.addColorStop(.25,P.inner);
+ g.addColorStop(.7,P.tip);g.addColorStop(1,'#7a1470');x.fillStyle=g;x.fillRect(0,0,256,512);
+ for(let i=-6;i<=6;i++){
+  x.strokeStyle=i?'rgba(60,0,60,.4)':'rgba(255,170,235,.6)';x.lineWidth=i?2:5;
+  x.beginPath();x.moveTo(128,512);x.quadraticCurveTo(128+i*30,300,128+i*13,20+Math.abs(i)*22);x.stroke();}
+ for(let i=0;i<500;i++){x.fillStyle=`rgba(255,200,245,${rand(.1,.5)})`;x.beginPath();
+  x.arc(rand(0,256),rand(150,480),rand(.5,2.2),0,7);x.fill();}
+ const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t;
+}
+const OUTLINE=[[0,.12],[.2,.34],[.45,.54],[.56,.43],[.64,.52],[.73,.28],[.8,.31],[.9,.11],[1,0]];
+function widthAt(u){
+ for(let i=1;i<OUTLINE.length;i++){const [a,wa]=OUTLINE[i-1],[b,wb]=OUTLINE[i];
+  if(u<=b)return wa+(wb-wa)*(u-a)/(b-a);}
+ return 0;
+}
+function petalGeo(L){
+ const g=new THREE.PlaneGeometry(1,1,16,50),p=g.attributes.position;
+ for(let i=0;i<p.count;i++){
+  const v=p.getX(i)*2,u=clamp(p.getY(i)+.5,0,1),w=widthAt(u)*L;
+  const cup=L*(.2*Math.sin(Math.PI*u*.85)-.14*u*u*u);
+  p.setXYZ(i,v*w,u*L,cup+v*v*w*.35+Math.abs(Math.sin(v*7))*.03*L*u*(1-u));
+ }
+ g.computeVertexNormals();return g;
+}
+function buildHead(){
+ head.traverse(o=>o.geometry&&o.geometry.dispose());head.clear();petals=[];teeth=[];
+ petalMat.map?.dispose();petalMat.map=petalMat.emissiveMap=petalTexture();petalMat.needsUpdate=true;
+ const geo=petalGeo(P.petalLen);
+ const ring=(g,m,n,off,scale,z,list)=>{for(let i=0;i<n;i++){
+  const hold=new THREE.Group(),q=new THREE.Mesh(g,m);hold.rotation.z=(i+off)/n*Math.PI*2;
+  q.position.set(0,.45,z);q.scale.setScalar(scale*rand(.93,1.07));hold.add(q);head.add(hold);list?.push(q);}};
+ ring(geo,petalMat,P.petals,0,1,0,petals);
+ ring(geo,petalMat,P.petals,.5,.78,-.22,petals);
+ ring(geo,stalkMat,5,.25,.48,-.6,petals);
+ const bulb=new THREE.Mesh(new THREE.SphereGeometry(.75,24,16),stalkMat);bulb.position.z=-.5;
+ const lips=new THREE.Mesh(new THREE.TorusGeometry(.66,.22,14,36),mat('#a82a74',{roughness:.35}));lips.position.z=.25;
+ const throat=new THREE.Mesh(new THREE.SphereGeometry(.64,24,16,0,Math.PI*2,Math.PI/2,Math.PI/2),
+  mat('#22000f',{side:THREE.DoubleSide}));throat.rotation.x=-Math.PI/2;throat.position.z=.25;
+ head.add(bulb,lips,throat);
+ for(let i=0;i<28;i++){
+  const a=i/28*Math.PI*2,c=new THREE.Mesh(new THREE.ConeGeometry(.065,i%2?.25:.45,6),toothMat);
+  c.quaternion.setFromUnitVectors(UP,V(-Math.cos(a),-Math.sin(a),.8).normalize());
+  c.userData.a=a;head.add(c);teeth.push(c);
+ }
+}
+// ---------- modular leaves ----------
+const leafGeo=new THREE.PlaneGeometry(1,1,10,36);
+{const p=leafGeo.attributes.position,col=[];
+ for(let i=0;i<p.count;i++){
+  const v=p.getX(i)*2,u=clamp(p.getY(i)+.5,0,1);
+  const w=.17*Math.pow(Math.max(0,Math.sin(Math.PI*Math.pow(u,.7))),.9)*(1+(Math.abs(v)>.99?.45*((u*10)%1):0));
+  p.setXYZ(i,v*w,u,.45*u*(1-u)-.3*u*u*u+v*v*w*.6);
+  const s=Math.abs(v)<.05?1.5:.65+.35*Math.abs(Math.sin((u*11-Math.abs(v)*3)*Math.PI));
+  col.push(s*(.7+.3*u),s,s*.75);
+ }
+ leafGeo.setAttribute('color',new THREE.Float32BufferAttribute(col,3));leafGeo.computeVertexNormals();}
+let baseLeaves=[],stemLeaves=[];
+const newLeaf=()=>{const m=new THREE.Mesh(leafGeo,leafMat);scene.add(m);return m;};
+function buildLeaves(){
+ [...baseLeaves,...stemLeaves].forEach(l=>scene.remove(l.mesh));
+ const make=o=>({mesh:newLeaf(),seed:rand(0,9),...o});
+ baseLeaves=Array.from({length:P.leaves},(_,i)=>make({a:i/P.leaves*Math.PI*2+rand(-.25,.25),
+  lift:i%3?rand(.25,.8):rand(1.3,2.4),size:rand(4,11)}));
+ stemLeaves=Array.from({length:P.stemLeaves},(_,i)=>make({u:.08+.6*i/Math.max(1,P.stemLeaves),
+  a:i*2.4,size:rand(1.4,3.6)*(1-.5*i/P.stemLeaves)}));
+}
+function orient(mesh,dir,size){
+ dir.normalize();const n=UP.clone().addScaledVector(dir,-dir.y);
+ if(n.lengthSq()<.01)n.set(1,0,0).addScaledVector(dir,-dir.x);
+ n.normalize();
+ mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(V().crossVectors(dir,n),dir,n));
+ mesh.scale.setScalar(size);
+}
+function updateLeaves(t){
+ const g=ease(clamp((age-.3)/3,0,1));
+ for(const l of baseLeaves){
+  const a=l.a+Math.sin(t*.45+l.seed)*.05,lift=l.lift+Math.sin(t*.7+l.seed*2)*.06;
+  l.mesh.position.set(base.x+Math.cos(l.a),base.y+.2,base.z+Math.sin(l.a));
+  orient(l.mesh,V(Math.cos(a),lift+(1-g)*3,Math.sin(a)),l.size*P.leafSize*g+.01);
+ }
+ for(const l of stemLeaves){
+  const i=Math.floor(l.u*(N-1)),tan=stalk.T[i];
+  const out=stalk.N[i].clone().applyAxisAngle(tan,l.a+Math.sin(t*.8+l.seed)*.1);
+  l.mesh.position.copy(stalkPts[i]).addScaledVector(out,P.thick);
+  l.mesh.visible=stalkPts[i].y>surf(stalkPts[i].x,stalkPts[i].z)+.4;
+  orient(l.mesh,out.addScaledVector(tan,.6),l.size*P.leafSize*g+.01);
+ }
+}
+
+// ---------- four attack arms that branch from the main stem ----------
+const AN=80,armTarget=V(),armBall=V();
+let armStill=0,armFollow=1;
+const arms=[-.15,.9,2.24,3.29].map((th,i)=>({th,ext:0,seed:i*1.7,k:i*.23,period:3+i*.37,roll:0,swing:1,
+ dir:V(),tube:new Tube(AN,9,stalkMat),pts:points(AN),body:points(AN),leaves:Array.from({length:4},newLeaf)}));
+// push point p out of point q (both move if "both" is true)
+function repel(p,q,min,both){
+ const dx=p.x-q.x,dy=p.y-q.y,dz=p.z-q.z,d2=dx*dx+dy*dy+dz*dz;
+ if(d2>=min*min)return;
+ const d=Math.sqrt(d2)||.001,k=(min-d)/d*(both?.5:1);
+ p.x+=dx*k;p.y+=dy*k;p.z+=dz*k;
+ if(both){q.x-=dx*k;q.y-=dy*k;q.z-=dz*k;}
+}
+// 1 = gripping the ball. Pull back, stay coiled, strike, hold.
+function reachAt(k){
+ if(k<.32)return 1-ease(k/.32);
+ if(k<.48)return 0;
+ if(k<.7){const x=(k-.48)/.22;return x*x*x*(x*(x*6-15)+10);}
+ return 1;
+}
+function updateArms(dt,t,ball,track){
+ const i0=Math.floor(.45*(N-1)),origin=stalkPts[i0];
+ // once out, the arms stay out until Call back (or the ball is deleted)
+ const out=!!ball&&!calledBack&&age>3&&(arms[0].ext>0||origin.distanceTo(ball.position)<P.armLen+3);
+ if(ball){
+  const moved=ball===drag||ball.position.distanceTo(armBall)/Math.max(dt,.001)>.5;
+  armStill=moved?0:armStill+dt;armBall.copy(ball.position);
+ }
+ if(out&&track)armTarget.lerp(ball.position,damp(3.5,dt));
+ // 1 = just follow (ball moving or taken), 0 = free to wind up and strike
+ armFollow=lerp(armFollow,!track||armStill<.8?1:0,damp(3,dt));
+ const f=armTarget.clone().sub(origin),dist=Math.min(f.length(),P.armLen);f.normalize();
+ const s=V().crossVectors(f,UP);if(s.lengthSq()<.01)s.set(1,0,0);s.normalize();
+ const o=V().crossVectors(s,f).normalize(),end=origin.clone().addScaledVector(f,dist);
+ const tipP=V();
+ for(const a of arms){
+  a.ext=clamp(a.ext+(out?dt*.55:-dt*.8),0,1);
+  if(out){
+   if(armFollow>.95)a.k=.97-a.seed/1.7*.09;          // stay reached out, still staggered
+   else if(armFollow<.5){a.k+=dt*P.armRate/a.period;
+    if(a.k>=1){a.k-=1;a.roll=rand(-.6,.6);a.swing=rand(.5,1.4);}}
+  }
+  a.dir.set(0,0,0).addScaledVector(s,Math.cos(a.th)).addScaledVector(o,Math.sin(a.th));
+  const reach=lerp(reachAt(a.k),1,armFollow),coil=1-reach,spread=P.armSpread*(1+dist*.08),e=ease(a.ext);
+  // the tip travels its own swinging arc between the wind-up pose and the grip
+  const route=a.dir.clone().applyAxisAngle(f,a.roll),swing=P.armCurve*a.swing*(2+dist*.3);
+  const grip=end.clone().addScaledVector(a.dir,1.15);
+  // wind-up only pulls part of the way back, never down to the stem
+  const wind=origin.clone().lerp(grip,.65).addScaledVector(a.dir,spread*1.2).addScaledVector(UP,dist*.2)
+   .addScaledVector(route,Math.sin(t*2.7+a.seed)*.7);
+  const c1=wind.clone().addScaledVector(route,swing).addScaledVector(UP,dist*.2);
+  const c2=grip.clone().addScaledVector(route,swing).addScaledVector(f,-dist*.1).addScaledVector(UP,dist*.12);
+  bez(tipP,wind,c1,c2,grip,reach);
+  const d=origin.distanceTo(tipP);
+  const m1=origin.clone().addScaledVector(a.dir,spread*1.2).addScaledVector(UP,coil*3);
+  const m2=tipP.clone().addScaledVector(a.dir,spread*(.6+coil*.6)).addScaledVector(f,-d*.25).addScaledVector(UP,coil*2);
+  const chord=tipP.clone().sub(origin).normalize();
+  const e1=a.dir.clone().addScaledVector(chord,-a.dir.dot(chord)).normalize();
+  const e2=V().crossVectors(chord,e1);
+  const turns=lerp(2.4,1.1,reach),front=clamp((a.k-.48)/.27,0,1),
+   whip=Math.sin(Math.PI*front)*2*P.armCurve*(1-armFollow);
+  a.pts.forEach((q,i)=>{
+   const u=i/(AN-1),w=u*e;
+   if(w<.85){
+    const x=w/.85;
+    bez(q,origin,m1,m2,tipP,x);
+    const amp=P.armBend*(.6+coil)*Math.min(1.5,d*.12)*Math.sin(Math.PI*x),ang=x*turns*Math.PI*2-t*2.6+a.seed;
+    q.addScaledVector(e1,Math.sin(ang)*amp*.7).addScaledVector(e2,Math.cos(ang)*amp);
+    q.addScaledVector(route,Math.exp(-((x-front)**2)/.015)*whip*Math.sin(Math.PI*x));   // whip wave
+   }else{                                   // tip hooks like a claw
+    const phi=(w-.85)/.15*lerp(2.6,1.3,reach);
+    q.copy(tipP).addScaledVector(a.dir,(Math.cos(phi)-1)*1.15).addScaledVector(f,Math.sin(phi)*1.15);
+   }
+   if(a.ext<.02)a.body[i].copy(origin);
+   a.body[i].lerp(q,damp(8+16*Math.pow(1-u,3)+whip*3,dt));q.copy(a.body[i]);
+  });
+  a.pts[0].copy(origin);
+ }
+ // keep arms clear of each other, the main stem and the flower head
+ for(let n=0;n<4;n++){
+  arms.forEach((a,k)=>{
+   for(let i=8;i<AN;i++){
+    const p=a.pts[i];
+    for(let j=0;j<N;j+=3)if(i>24||Math.abs(j-i0)>16)repel(p,stalkPts[j],P.thick*1.5+.3,false);
+    for(let m=k+1;m<arms.length;m++)for(let j=8;j<AN;j+=2)repel(p,arms[m].pts[j],.85,true);
+    if(i>20)repel(p,headPos,1.7*P.size,false);
+   }
+  });
+  for(const a of arms)for(let i=1;i<AN-1;i++){
+   a.pts[i].lerp(a.pts[i-1].clone().add(a.pts[i+1]).multiplyScalar(.5),.35);
+   a.pts[i].y=Math.max(a.pts[i].y,surf(a.pts[i].x,a.pts[i].z)+.25);
+  }
+ }
+ for(const a of arms){
+  a.tube.mesh.visible=a.ext>.02;
+  a.tube.update(a.pts,u=>P.thick*(.7-.55*u)*smooth(a.ext,0,.25));
+  a.leaves.forEach((l,j)=>{
+   const i=Math.floor((.2+j*.17)*(AN-1)),tan=a.tube.T[i];
+   l.position.copy(a.pts[i]);l.visible=a.ext>.05;
+   orient(l,a.dir.clone().addScaledVector(tan,.8),(2.2-j*.3)*P.leafSize*ease(a.ext)+.01);
+  });
+ }
+}
+// ---------- stalk, thorns, tendril ----------
+const N=180;
+const stalk=new Tube(N,14,stalkMat),stalkPts=points(N),carrier=points(N),target=points(N),body=points(N);
+const thorns=new THREE.InstancedMesh(new THREE.ConeGeometry(.1,.5,5),thornMat,200);
+thorns.frustumCulled=false;scene.add(thorns);
+const tongue=new Tube(110,8,tongueMat),tonguePts=points(110);
+const pod=new THREE.Group();scene.add(pod);
+pod.add(new THREE.Mesh(new THREE.SphereGeometry(.35,16,12),podMat));
+for(let i=0;i<14;i++){const d=V().randomDirection(),c=new THREE.Mesh(new THREE.ConeGeometry(.1,.55,6),podMat);
+ c.position.copy(d).multiplyScalar(.4);c.quaternion.setFromUnitVectors(UP,d);pod.add(c);}
+const filaments=Array.from({length:7},()=>{const bead=new THREE.Mesh(new THREE.SphereGeometry(.1,8,8),podMat);
+ scene.add(bead);return {tube:new Tube(20,5,tongueMat),pts:points(20),bead};});
+const mound=new THREE.Mesh(new THREE.SphereGeometry(1.4,20,10),rootMat);scene.add(mound);
+// ---------- balls ----------
+const balls=[];let selected=null;
+function addBall(x=rand(-10,10),z=rand(5,14)){
+ const b=new THREE.Mesh(new THREE.SphereGeometry(.65,32,20),
+  mat(new THREE.Color().setHSL(balls.length*.23+.11,.9,.55),{roughness:.3}));
+ b.position.set(x,surf(x,z)+.65,z);scene.add(b);balls.push(b);selected=b;
+}
+// ---------- snake movement ----------
+const core=V(),vel=V(),soft=V(),sideAxis=V(1,0,0),headPos=V(),mouth=V(),fwd=V(0,0,1),aim=V(),
+ tip=V(),from=V(),throwFrom=V(),throwTo=V();
+let phase=0,activity=0,recoil=0,age=0,state,held,wrap,timer,cooldown=0,chomp=0,look=0,calledBack=false;
+let thrown=null,throwT=0;
+function regrow(){
+ base.y=surf(base.x,base.z);mound.position.copy(base);
+ mound.scale.set(.6+P.rootThick*.7,.25+P.rootThick*.35,.6+P.rootThick*.7);
+ if(held)held.scale.setScalar(1);
+ core.copy(base);core.y-=2;soft.copy(core);headPos.copy(core);vel.set(0,0,0);
+ body.forEach(p=>p.copy(core));
+ arms.forEach(a=>a.ext=0);armTarget.copy(base).add(V(0,5,8));
+ age=0;activity=0;recoil=0;state='rest';held=null;wrap=0;look=0;aim.set(0,.5,1).normalize();
+ head.quaternion.setFromUnitVectors(V(0,0,1),aim);tip.copy(core);
+ buildHunters();
+}
+function release(){if(held){held.scale.setScalar(1);held=null;}state='rest';wrap=0;cooldown=2;}
+function moveHead(goal,dt){
+ soft.lerp(goal,damp(2.2,dt));
+ const out=core.clone().sub(base).normalize();
+ const back=soft.clone().sub(core).dot(out)<0;
+ const w=P.agility*(back?.8:1);
+ vel.addScaledVector(soft.clone().sub(core),w*w*dt).multiplyScalar(Math.exp(-2*w*dt)).clampLength(0,P.speed);
+ core.addScaledVector(vel,dt);
+ const speed=vel.length();
+ activity+=(clamp(speed/3,0,1)-activity)*damp(2,dt);
+ recoil+=(clamp(-vel.dot(out)/3.5,0,1)-recoil)*damp(1.8,dt);
+ phase+=dt*(P.idle+speed*.5);
+ const s=V().crossVectors(core.clone().sub(base),UP);
+ if(s.length()>1)sideAxis.lerp(s.normalize(),damp(1.5,dt)).normalize();
+}
+function shapeBody(dt){
+ headPos.copy(core).addScaledVector(sideAxis,Math.sin(phase*.8)*P.sway*(.25+.75*activity));
+ headPos.y+=Math.sin(phase*.55+1)*P.sway*.3;
+ if(age>2)headPos.y=Math.max(headPos.y,surf(headPos.x,headPos.z)+2);
+ const d=headPos.distanceTo(base);
+ const chordDir=headPos.clone().sub(base).sub(V(0,3,0)).normalize();
+ const neck=chordDir.lerp(aim,.5).normalize();
+ const p0=base.clone().setY(base.y-.8),p1=base.clone().addScaledVector(UP,d*.45+1.5),
+  p2=headPos.clone().addScaledVector(neck,-(d*.3+.8));
+ let len=0;
+ carrier.forEach((q,i)=>{bez(q,p0,p1,p2,headPos,i/(N-1));if(i)len+=q.distanceTo(carrier[i-1]);});
+ const amp=P.bend*(.7+.3*activity)*Math.min(1.7,d*.13),k=Math.PI*2*P.bends/10;
+ let s=0;
+ for(let i=0;i<N;i++){
+  const u=i/(N-1);if(i)s+=carrier[i].distanceTo(carrier[i-1]);
+  const tan=carrier[Math.min(i+1,N-1)].clone().sub(carrier[Math.max(i-1,0)]).normalize();
+  const side=sideAxis.clone().addScaledVector(tan,-sideAxis.dot(tan)).normalize();
+  const over=V().crossVectors(side,tan).normalize();
+  const env=smooth(u,0,.22)*(1-smooth(u,.72,1)),ph=k*(len-s)-phase;
+  const rear=Math.sin(Math.PI*clamp((u-.55)/.45,0,1))*recoil;
+  target[i].copy(carrier[i]).addScaledVector(side,Math.sin(ph)*amp*env)
+   .addScaledVector(over,Math.sin(ph*.7+1.3)*amp*.4*env+rear*2.2);
+  body[i].lerp(target[i],damp(P.follow+14*Math.pow(Math.abs(u*2-1),3),dt));
+  stalkPts[i].copy(body[i]);
+ }
+ stalkPts[N-1].copy(headPos);body[N-1].copy(headPos);
+ untangle();
+}
+
+function untangle(){
+ const min=P.thick*3.2;
+ for(let n=0;n<4;n++){
+  for(let i=4;i<N-1;i+=2)for(let j=i+24;j<N-1;j+=2){
+   const a=stalkPts[i],b=stalkPts[j],dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z,q=dx*dx+dy*dy+dz*dz;
+   if(q>=min*min)continue;
+   const d=Math.sqrt(q),push=V(dx,dy,dz);
+   if(d<.01)push.copy(UP);else push.divideScalar(d);
+   push.multiplyScalar((min-d)*.5);
+   for(let o=-5;o<=5;o++){const f=1-Math.abs(o)/6;
+    if(i+o>3)stalkPts[i+o].addScaledVector(push,-f*.5);
+    if(j+o<N-2)stalkPts[j+o].addScaledVector(push,f*.5);}
+  }
+  const reach=P.petalLen*P.size*.9;
+  for(let i=8;i<N-14;i++){
+   const r=stalkPts[i].clone().sub(headPos),front=r.dot(aim);
+   if(r.length()<reach&&front>-1.4)stalkPts[i].addScaledVector(aim,(-1.4-front)*.5);
+  }
+  for(let i=1;i<N-1;i++)stalkPts[i].lerp(stalkPts[i-1].clone().add(stalkPts[i+1]).multiplyScalar(.5),.45);
+ }
+ const need=stalkPts.map((q,i)=>i>N*.12&&i<N-1?Math.max(0,surf(q.x,q.z)+P.thick-q.y):0),lift=[...need];
+ for(let n=0;n<30;n++)for(let i=1;i<N-1;i++)lift[i]=Math.max(need[i],(lift[i-1]+lift[i+1])/2);
+ stalkPts.forEach((q,i)=>q.y+=lift[i]);
+}
+function update(dt,t){
+ cooldown-=dt;age+=dt;
+ const prey=held||(balls.includes(selected)?selected:null);
+ const hunting=prey&&state!=='hold'&&age>2&&!calledBack;
+ const goal=base.clone().add(V(1,9,3));
+ if(hunting){
+  const back=prey.position.clone().sub(base).setY(0).normalize();
+  goal.copy(prey.position).addScaledVector(back,-Math.min(4.5,P.tongue*.5));goal.y+=3;
+ }
+ goal.sub(base).clampLength(0,P.maxLen*.7).add(base);
+ if(state!=='rest'&&state!=='hold')goal.copy(soft);
+ moveHead(goal,dt);
+ const face=(hunting?prey.position:camera.position).clone().sub(headPos).normalize();
+ if(age<2)face.set(0,.8,.6).normalize();
+ aim.lerp(face,damp(2.2,dt)).normalize();
+ shapeBody(dt);
+ fwd.set(0,0,1).applyQuaternion(head.quaternion);
+ head.quaternion.premultiply(new THREE.Quaternion().setFromUnitVectors(fwd,aim)).normalize();
+ fwd.copy(aim);
+ head.position.copy(headPos);head.scale.setScalar(P.size);
+ mouth.copy(headPos).addScaledVector(fwd,.4*P.size);
+ stalk.update(stalkPts,u=>P.thick*(1.4-.55*u));
+ const m=new THREE.Object3D();let n=0,s=0,next=1.5;
+ for(let i=1;i<N-6;i++){
+  s+=stalkPts[i].distanceTo(stalkPts[i-1]);
+  if(s>next&&n<200){next+=.65;
+   const tn=stalk.T[i],dir=stalk.N[i].clone().applyAxisAngle(tn,n*2.4);
+   m.position.copy(stalkPts[i]).addScaledVector(dir,P.thick*(1.4-.55*i/N));
+   m.quaternion.setFromUnitVectors(UP,dir.addScaledVector(tn,-.5).normalize());
+   m.updateMatrix();thorns.setMatrixAt(n++,m.matrix);}
+ }
+ thorns.count=n;thorns.instanceMatrix.needsUpdate=true;
+ const op=P.open*smooth(age,.8,3);
+ petals.forEach((p,i)=>p.rotation.x=(1-op)*1.4+Math.sin(age*1.2+i*.9)*.035);
+ chomp=state==='chew'?Math.abs(Math.sin(timer*9)):0;
+ teeth.forEach(c=>{const r=.58-chomp*.3;c.position.set(Math.cos(c.userData.a)*r,Math.sin(c.userData.a)*r,.4);});
+ look=clamp(look+(hunting&&vel.length()<2.5&&core.distanceTo(soft)<2?dt:-dt),0,1);
+ tongueLogic(dt,prey);drawTongue();
+ filaments.forEach((f,i)=>{
+  const a=i/7*Math.PI*2,start=head.localToWorld(V(Math.cos(a)*.45,Math.sin(a)*.45,.4)),
+   end=head.localToWorld(V(Math.cos(a)*1.5,Math.sin(a)*1.5,1.8));
+  if(prey)end.addScaledVector(prey.position.clone().sub(end).clampLength(0,1.2),ease(look));
+  const c1=start.clone().addScaledVector(fwd,1.3),c2=end.clone().addScaledVector(UP,.7);
+  f.pts.forEach((q,j)=>bez(q,start,c1,c2,end,j/19));
+  f.tube.update(f.pts,u=>.05*(1-u*.5));f.bead.position.copy(end);
+ });
+ if(thrown){throwT=Math.min(1,throwT+dt);thrown.position.lerpVectors(throwFrom,throwTo,throwT);
+  thrown.position.y+=Math.sin(Math.PI*throwT)*5;if(throwT===1)thrown=null;}
+ updateHunters(dt,calledBack?null:prey);
+ updateArms(dt,t,prey,!!hunting&&!held);
+ document.getElementById('status').textContent=
+  age<2?'emerging':state!=='rest'?state:recoil>.25?'drawing back':vel.length()>1?'slithering':'watching';
+}
+function tongueLogic(dt,prey){
+ if(held&&(!balls.includes(held)||held===drag))release();
+ const begin=s=>{state=s;timer=0;from.copy(tip);};
+ if(state==='rest'){
+  const g=mouth.clone().addScaledVector(fwd,2.5);g.y-=1.5;
+  tip.lerp(g,damp(5,dt));
+  if(P.auto&&prey&&prey!==drag&&prey!==thrown&&age>3&&look>.8&&cooldown<0&&
+   mouth.distanceTo(prey.position)<P.tongue)begin('strike');
+ }else if(state==='strike'){
+  if(!prey||prey===drag||mouth.distanceTo(prey.position)>P.tongue+2){release();return;}
+  timer=Math.min(1,timer+dt*1.8);tip.lerpVectors(from,prey.position,ease(timer));
+  if(timer===1){held=prey;wrap=0;state='wrap';}
+ }else if(state==='wrap'){
+  tip.copy(held.position);wrap=Math.min(1,wrap+dt*.8);if(wrap===1)begin('reel');
+ }else if(state==='reel'){
+  timer=Math.min(1,timer+dt*.6);
+  tip.lerpVectors(from,mouth.clone().addScaledVector(fwd,.9),ease(timer));held.position.copy(tip);
+  if(timer===1){
+   if(P.after==='eat'){state='chew';timer=1.8;}
+   else if(P.after==='hold')state='hold';
+   else{thrown=held;throwT=0;throwFrom.copy(held.position);
+    const x=base.x+rand(-12,12),z=base.z+rand(5,14);throwTo.set(x,surf(x,z)+.65,z);release();cooldown=4;}
+  }
+ }else if(state==='hold'){
+  tip.copy(mouth).addScaledVector(fwd,2.2);held.position.copy(tip);
+ }else if(state==='chew'){
+  timer-=dt;tip.copy(mouth);held.position.copy(mouth);held.scale.setScalar(Math.max(.01,timer/1.8));
+  if(timer<=0){const b=held;release();const x=base.x+rand(-12,12),z=base.z+rand(5,14);
+   b.position.set(x,surf(x,z)+.65,z);cooldown=3;}
+ }
+}
+function drawTongue(){
+ const coil=held&&state!=='chew'?wrap:0,split=coil?70:110,R=.77;
+ const spiral=(out,k)=>{const a=k*Math.PI*5*coil;
+  return out.set(Math.cos(a)*R,(k-.5)*.9*coil,Math.sin(a)*R).add(held.position);};
+ const end=coil?spiral(V(),0):tip.clone();
+ const len=mouth.distanceTo(end),sd=V().crossVectors(fwd,UP).normalize();
+ const p1=mouth.clone().addScaledVector(fwd,len*.6+1).addScaledVector(sd,len*.35);
+ const p2=end.clone().addScaledVector(UP,len*.35+.4).addScaledVector(sd,-len*.4);
+ tonguePts.forEach((q,i)=>i<split?bez(q,mouth,p1,p2,end,i/(split-1)):spiral(q,(i-split+1)/(110-split)));
+ tongue.update(tonguePts,u=>.17-.09*u);
+ pod.position.copy(tonguePts[109]);pod.visible=state!=='chew';pod.scale.setScalar(coil?.45:1);
+}
+// ---------- mouse ----------
+let drag=null,planting=false;const ray=new THREE.Raycaster(),plane=new THREE.Plane(),offset=V(),hit=V();
+const setRay=e=>ray.setFromCamera({x:e.clientX/innerWidth*2-1,y:-e.clientY/innerHeight*2+1},camera);
+addEventListener('pointerdown',e=>{
+ if(e.target!==renderer.domElement||e.button!==0)return;setRay(e);
+ if(planting){const h=ray.intersectObject(ground)[0];
+  if(h){base.copy(h.point);regrow();planting=false;plantBtn.classList.remove('on');}return;}
+ const h=ray.intersectObjects(balls)[0];if(!h)return;
+ drag=selected=h.object;if(thrown===drag)thrown=null;controls.enabled=false;
+ plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(V()).setY(0).normalize(),drag.position);
+ offset.set(0,0,0);if(ray.ray.intersectPlane(plane,hit))offset.subVectors(drag.position,hit);
+},{capture:true});
+addEventListener('pointermove',e=>{if(!drag)return;setRay(e);
+ if(ray.ray.intersectPlane(plane,hit)){drag.position.copy(hit).add(offset);
+  drag.position.y=Math.max(drag.position.y,surf(drag.position.x,drag.position.z)+.65);}});
+addEventListener('pointerup',()=>{drag=null;controls.enabled=true;});
+addEventListener('wheel',e=>{if(drag){const d=-e.deltaY*.005;drag.position.y+=d;offset.y+=d;}});
+// ---------- editor panel ----------
+const ui=document.getElementById('ui'),inputs={};
+const el=(tag,props,parent=ui)=>parent.appendChild(Object.assign(document.createElement(tag),props));
+const title=s=>el('h3',{textContent:s});
+function slider(key,name,min,max,stp,done){
+ const l=el('label',{textContent:name}),i=el('input',{type:'range',min,max,step:stp},l);
+ i.value=P[key];i.oninput=()=>{P[key]=+i.value;};if(done)i.onchange=done;inputs[key]=i;
+}
+function color(key,name,fn){
+ const l=el('label',{textContent:name}),i=el('input',{type:'color',value:P[key]},l);
+ i.oninput=()=>{P[key]=i.value;fn();};inputs[key]=i;
+}
+const button=(name,fn)=>el('button',{textContent:name,onclick:fn});
+function applyColors(){stalkMat.color.set(P.stalk);leafMat.color.set(P.leaf);rootMat.color.set(P.rootCol);
+ tongueMat.color.set(P.tongueCol);tongueMat.emissive.set(P.tongueCol);}
+title('Planting');
+const plantBtn=button('Plant here (click ground)',()=>{planting=!planting;plantBtn.classList.toggle('on',planting);});
+button('Replay growth',regrow);
+const backBtn=button('Call back',()=>{calledBack=!calledBack;backBtn.classList.toggle('on',calledBack);if(calledBack)release();});
+title('Snake motion');slider('bend','Body bend',0,1.6,.05);slider('bends','Bend count',.4,2,.1);
+slider('sway','Head weave',0,3,.1);slider('idle','Idle slither',0,2,.1);slider('follow','Body response',2,14,.5);
+slider('speed','Top speed',2,14,.5);slider('agility','Agility',.8,4,.1);
+slider('maxLen','Max reach',10,36,1);slider('thick','Thickness',.15,.8,.01);
+title('Attack arms');slider('armLen','Reach',6,26,1);slider('armSpread','Spread',1,5,.1);slider('armBend','Coil / bend',0,2,.1);
+slider('armCurve','Strike swing',0,2,.1);slider('armRate','Attack tempo',.4,2,.1);
+title('Flower');slider('size','Head size',.5,2,.05);slider('petals','Petals',4,10,1,buildHead);
+slider('petalLen','Petal length',2,5.5,.1,buildHead);slider('open','Openness',0,1,.01);
+color('inner','Petal center',buildHead);color('tip','Petal tips',buildHead);color('stalk','Stalk',applyColors);
+title('Leaves');slider('leaves','Giant leaves',0,20,1,buildLeaves);slider('stemLeaves','Stalk leaves',0,14,1,buildLeaves);
+slider('leafSize','Leaf size',.3,1.8,.05);color('leaf','Color',applyColors);button('Shuffle leaves',buildLeaves);
+title('Tendril');slider('tongue','Reach',5,16,.5);color('tongueCol','Color',applyColors);
+const sel=el('select',{},el('label',{textContent:'After grab'}));
+['eat','hold','throw'].forEach(v=>el('option',{value:v,textContent:v},sel));
+sel.onchange=()=>{P.after=sel.value;if(state==='hold')release();};inputs.after=sel;
+const autoBtn=button('Auto grab',()=>{P.auto=!P.auto;autoBtn.classList.toggle('on',P.auto);});autoBtn.classList.add('on');
+button('Release',release);
+title('Roots');slider('rootDensity','Root density',0,1,.05,buildHunters);
+slider('rootThick','Thickness',.15,1.2,.05,regrow);slider('hunters','Root strands',1,8,1,buildHunters);
+slider('huntSpeed','Growth speed',1,12,.5);slider('rootHeight','Air height',0,9,.25,buildHunters);
+slider('arc','Arc amount',0,2,.1,buildHunters);slider('twist','Twist in air',0,2,.1,buildHunters);
+slider('crink','Crookedness',0,1.8,.1,buildHunters);slider('dive','Soil depth',0,1.8,.05,buildHunters);
+slider('linkChance','Cross-links',0,1,.1,buildHunters);color('rootCol','Color',applyColors);
+title('Balls');button('+ Ball',()=>addBall());
+button('Delete selected',()=>{if(!selected)return;release();scene.remove(selected);
+ balls.splice(balls.indexOf(selected),1);selected=balls.at(-1)||null;thrown=null;});
+title('Design file');
+button('Save',()=>{const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(P)]));a.download='plant.json';a.click();});
+const file=el('input',{type:'file',accept:'.json'});
+file.onchange=async()=>{Object.assign(P,JSON.parse(await file.files[0].text()));
+ for(const k in inputs)inputs[k].value=P[k];
+ autoBtn.classList.toggle('on',P.auto);applyColors();buildHead();buildLeaves();regrow();};
+// ---------- start ----------
+buildHead();buildLeaves();regrow();addBall(6,12);
+const clock=new THREE.Clock();let time=0;
+renderer.setAnimationLoop(()=>{
+ const dt=Math.min(clock.getDelta(),.05);time+=dt;
+ update(dt,time);updateLeaves(time);controls.update();renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
