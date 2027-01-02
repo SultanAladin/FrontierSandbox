@@ -1,0 +1,1877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Glacial Depths - Infinite Ice Cave</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #02070c;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    color: #d8f1ff;
+    user-select: none;
+  }
+  canvas#gl {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+  }
+  .panel {
+    position: fixed;
+    background: rgba(4, 18, 30, 0.55);
+    border: 1px solid rgba(170, 220, 255, 0.18);
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 12px;
+    line-height: 1.7;
+    letter-spacing: 0.04em;
+    pointer-events: none;
+    transition: opacity 0.4s;
+  }
+  #help {
+    left: 18px;
+    bottom: 18px;
+  }
+  #stats {
+    right: 18px;
+    top: 18px;
+    text-align: right;
+    min-width: 170px;
+  }
+  #map {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    width: 150px;
+    height: 190px;
+    border-radius: 8px;
+    border: 1px solid rgba(170, 220, 255, 0.18);
+    background: rgba(4, 18, 30, 0.55);
+    pointer-events: none;
+    transition: opacity 0.4s;
+  }
+  b {
+    color: #8fd6ff;
+    font-weight: 600;
+  }
+  .hidden {
+    opacity: 0;
+  }
+  .bar {
+    position: fixed;
+    left: 0;
+    width: 100%;
+    height: 0;
+    background: #000;
+    transition: height 0.8s ease;
+    pointer-events: none;
+  }
+  #barTop {
+    top: 0;
+  }
+  #barBottom {
+    bottom: 0;
+  }
+  body.letterbox .bar {
+    height: 9vh;
+  }
+  #loading {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #02070c;
+    z-index: 10;
+    transition: opacity 1s;
+    text-align: center;
+    padding: 30px;
+  }
+  #loading h1 {
+    font-weight: 200;
+    font-size: 40px;
+    letter-spacing: 0.4em;
+    margin-bottom: 18px;
+  }
+  #loading p {
+    opacity: 0.7;
+    font-size: 13px;
+    max-width: 700px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="bar" id="barTop"></div>
+<div class="bar" id="barBottom"></div>
+
+<div class="panel" id="help">
+  <b>WASD</b> move &nbsp; <b>Mouse / Arrows</b> look &nbsp; <b>Shift</b> fast<br>
+  <b>Space / C</b> rise, sink &nbsp; <b>F</b> lamp &nbsp; <b>T</b> tour<br>
+  <b>L</b> letterbox &nbsp; <b>M</b> mute &nbsp; <b>H</b> hide UI<br>
+  <b>1-4</b> quality &nbsp; <b>P</b> screenshot
+</div>
+<div class="panel" id="stats"></div>
+<canvas id="map" width="300" height="380"></canvas>
+
+<div id="loading">
+  <h1>GLACIAL DEPTHS</h1>
+  <p id="loadText">Carving the glacier... (shader compilation can take a little while)</p>
+</div>
+
+<!-- ============================================================ -->
+<!-- SCENE VERTEX SHADER : one triangle covering the screen       -->
+<!-- ============================================================ -->
+<script id="vsFull" type="x-shader/x-vertex">#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<!-- ============================================================ -->
+<!-- SCENE FRAGMENT SHADER : the cave, ice, water and light       -->
+<!-- ============================================================ -->
+<script id="fsScene" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+uniform sampler3D uNoise;
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uPos;
+uniform vec3  uFwd;
+uniform vec3  uRight;
+uniform vec3  uUp;
+uniform float uFocal;
+uniform float uLamp;
+uniform int   uSteps;
+uniform int   uVolSteps;
+uniform vec4  uRipples[24];
+
+out vec4 fragColor;
+
+const vec3  SUN       = vec3(0.2453, 0.9113, 0.3308);
+const vec3  SUNCOL    = vec3(1.00, 0.90, 0.74);
+const vec3  SKYCOL    = vec3(0.38, 0.62, 0.95);
+const vec3  ABSORB    = vec3(1.55, 0.42, 0.19);
+const float HOLE_GAP  = 22.0;
+const float ROOM_GAP  = 38.0;
+const float ARCH_GAP  = 31.0;
+const float FAR       = 75.0;
+
+// ---------------------------------------------------------------
+// Noise. The same 3D texture is also sampled on the CPU so that
+// collision and dripping water match the rendered surface.
+// ---------------------------------------------------------------
+float noise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return texture(uNoise, (i + f + 0.5) / 64.0).r;
+}
+
+float rnd(int x, int y, int z) {
+  return texelFetch(uNoise, ivec3(x & 63, y & 63, z & 63), 0).r;
+}
+
+float fbm(vec3 p) {
+  float a = 0.5;
+  float s = 0.0;
+  for (int i = 0; i < 4; i++) {
+    s += a * noise(p);
+    p = p * 2.13 + vec3(11.7, 3.1, 7.9);
+    a *= 0.5;
+  }
+  return s;
+}
+
+// ---------------------------------------------------------------
+// Cave layout : centre line, width, height and floor
+// ---------------------------------------------------------------
+float pathX(float z) {
+  return 9.0 * sin(z * 0.045) + 4.0 * sin(z * 0.11 + 1.3);
+}
+
+float pathY(float z) {
+  return 2.3 + 0.5 * sin(z * 0.07);
+}
+
+float caveW(float z) {
+  float s = 0.5 + 0.5 * sin(z * 0.058 + 0.9);
+  return 5.5 + 6.0 * s * s + 0.6 * sin(z * 0.17);
+}
+
+float caveH(float z) {
+  float s = 0.5 + 0.5 * sin(z * 0.058 + 1.3);
+  return 4.8 + 3.4 * s * s + 0.4 * sin(z * 0.13);
+}
+
+float floorH(vec2 xz) {
+  float a = noise(vec3(xz.x * 0.17, 0.5, xz.y * 0.17));
+  float b = noise(vec3(xz.x * 0.6, 7.5, xz.y * 0.6));
+  return -0.25 + (a - 0.5) * 2.6 + (b - 0.5) * 0.4;
+}
+
+float ceilAt(vec2 xz) {
+  float dx = (xz.x - pathX(xz.y)) / caveW(xz.y);
+  return pathY(xz.y) + caveH(xz.y) * sqrt(max(0.0, 1.0 - dx * dx));
+}
+
+// ---------------------------------------------------------------
+// Sunlight holes : slanted shafts aligned with the sun
+// ---------------------------------------------------------------
+vec4 holeInfo(float k) {
+  int i = int(k);
+  float z = (k + 0.5) * HOLE_GAP + (rnd(i, 3, 7) - 0.5) * 8.0;
+  float x = pathX(z) + (rnd(i, 9, 2) - 0.5) * caveW(z) * 0.8;
+  float y = pathY(z) + caveH(z) * 0.8;
+  float r = 0.9 + rnd(i, 5, 11) * 1.5;
+  return vec4(x, y, z, r);
+}
+
+float holeDist(vec3 p) {
+  float zr = p.z - SUN.z / SUN.y * (p.y - 7.5);
+  vec4 h = holeInfo(floor(zr / HOLE_GAP));
+  vec3 q = p - h.xyz;
+  return h.w - length(q - SUN * dot(q, SUN));
+}
+
+float beam(vec3 p) {
+  float d = holeDist(p);
+  return smoothstep(-0.35, 0.65, d);
+}
+
+// ---------------------------------------------------------------
+// Ice formations
+// ---------------------------------------------------------------
+float spike(vec3 p, vec2 c, float baseY, float dir, float len, float rad) {
+  float t = clamp((p.y - baseY) * dir / len, 0.0, 1.0);
+  float r = mix(rad, 0.012, pow(t, 0.75));
+  r *= 1.0 + 0.11 * sin(t * len * 11.0 + c.x * 7.0) * (1.0 - t);
+  vec3 q = vec3(p.x - c.x, p.y - (baseY + dir * t * len), p.z - c.y);
+  return length(q) - r;
+}
+
+float bigSpikes(vec3 p) {
+  const float S = 2.8;
+  vec2 cell = floor(p.xz / S);
+  vec2 mid = (cell + 0.5) * S;
+  vec2 lp = abs(p.xz - mid);
+  float res = max(S * 0.5 - max(lp.x, lp.y), 0.0) + 0.3;
+  int ix = int(cell.x);
+  int iz = int(cell.y);
+  float r0 = rnd(ix, 1, iz);
+  if (r0 > 0.58) return res;
+  vec2 c = mid + (vec2(rnd(ix, 2, iz), rnd(ix, 3, iz)) - 0.5) * 1.2;
+  if (abs(c.x - pathX(c.y)) > caveW(c.y) * 0.93) return res;
+  float top = ceilAt(c) + 0.8;
+  float r3 = rnd(ix, 4, iz);
+  float len = 1.2 + r3 * r3 * 3.4;
+  float rad = 0.22 + rnd(ix, 5, iz) * 0.30;
+  res = min(res, spike(p, c, top, -1.0, len, rad));
+  if (r0 < 0.30) {
+    float base = floorH(c) - 0.25;
+    float up = 0.7 + rnd(ix, 6, iz) * 1.9;
+    res = min(res, spike(p, c, base, 1.0, up, rad * 1.15));
+  }
+  if (r0 < 0.055 && abs(c.x - pathX(c.y)) > 1.6) {
+    float base = floorH(c);
+    float t = clamp((p.y - base) / max(top - base, 0.1), 0.0, 1.0);
+    float waist = 0.22 + 0.55 * pow(abs(t * 2.0 - 1.0), 2.5);
+    float col = length(p.xz - c) - waist - 0.04 * sin(p.y * 7.0);
+    res = min(res, col);
+  }
+  return res;
+}
+
+float icicles(vec3 p) {
+  const float S = 0.8;
+  vec2 cell = floor(p.xz / S);
+  vec2 mid = (cell + 0.5) * S;
+  float top = ceilAt(mid) + 0.25;
+  if (p.y < top - 2.0) return top - 1.9 - p.y;
+  vec2 lp = abs(p.xz - mid);
+  float res = max(S * 0.5 - max(lp.x, lp.y), 0.0) + 0.12;
+  int ix = int(cell.x);
+  int iz = int(cell.y);
+  float cluster = noise(vec3(mid.x * 0.22, 3.5, mid.y * 0.22));
+  if (cluster < 0.50 || rnd(ix, 11, iz) > 0.7) return res;
+  vec2 c = mid + (vec2(rnd(ix, 12, iz), rnd(ix, 13, iz)) - 0.5) * 0.3;
+  float len = 0.35 + rnd(ix, 14, iz) * 1.35;
+  float rad = 0.07 + rnd(ix, 15, iz) * 0.08;
+  return min(res, spike(p, c, top, -1.0, len, rad));
+}
+
+float hexCrystal(vec3 q, vec3 a, float len, float rad) {
+  float t = dot(q, a);
+  vec3 rv = q - a * t;
+  vec3 u = normalize(cross(a, vec3(0.0, 0.0, 1.0)));
+  vec3 v = cross(a, u);
+  float x = abs(dot(rv, u));
+  float y = abs(dot(rv, v));
+  float hx = max(x * 0.866 + y * 0.5, y);
+  float d = max(hx - rad, (t - len) * 0.8 + hx * 0.6);
+  return max(d, -t);
+}
+
+float crystals(vec3 p) {
+  const float S = 6.5;
+  float k = floor(p.z / S);
+  int i = int(k);
+  float z = (k + 0.5) * S;
+  float side = rnd(i, 21, 4) > 0.5 ? 1.0 : -1.0;
+  float x = pathX(z) + side * caveW(z) * 0.68;
+  vec3 base = vec3(x, floorH(vec2(x, z)) - 0.15, z);
+  float bound = length(p - base) - 2.7;
+  float edge = S * 0.5 - abs(p.z - z) + 0.4;
+  if (bound > 0.3) return min(bound, edge);
+  float res = edge;
+  for (int j = 0; j < 5; j++) {
+    vec3 a = normalize(vec3((rnd(i, j, 31) - 0.5) * 1.7, 0.9, (rnd(i, j, 32) - 0.5) * 1.7));
+    float len = 0.7 + rnd(i, j, 33) * 1.6;
+    float rad = 0.10 + rnd(i, j, 34) * 0.17;
+    res = min(res, hexCrystal(p - base, a, len, rad));
+  }
+  return res;
+}
+
+float arches(vec3 p) {
+  float k = floor(p.z / ARCH_GAP);
+  int i = int(k);
+  float z = (k + 0.5) * ARCH_GAP;
+  float edge = ARCH_GAP * 0.5 - abs(p.z - z) + 0.5;
+  if (rnd(i, 41, 8) > 0.65) return edge;
+  vec2 c = vec2(pathX(z), pathY(z) - 0.6);
+  float R = 0.82 * min(caveW(z), caveH(z));
+  float ring = length(p.xy - c) - R;
+  float d = length(vec2(ring, p.z - z)) - 0.28 - 0.35 * noise(p * 1.4);
+  return min(d, edge);
+}
+
+// ---------------------------------------------------------------
+// Signed distance : positive in air, negative in ice
+// ---------------------------------------------------------------
+float map(vec3 p) {
+  float cx = pathX(p.z);
+  float cy = pathY(p.z);
+  float w = caveW(p.z);
+  float h = caveH(p.z);
+  vec2 q = vec2((p.x - cx) / w, (p.y - cy) / h);
+  float d = (1.0 - length(q)) * min(w, h);
+
+  // side chambers
+  float k = floor(p.z / ROOM_GAP);
+  int i = int(k);
+  float zc = (k + 0.5) * ROOM_GAP + (rnd(i, 51, 1) - 0.5) * 6.0;
+  float side = rnd(i, 52, 1) > 0.5 ? 1.0 : -1.0;
+  vec3 room = vec3(pathX(zc) + side * (caveW(zc) + 2.2), pathY(zc) + 0.4, zc);
+  float rr = 3.6 + rnd(i, 53, 1) * 2.6;
+  d = max(d, (rr - length((p - room) * vec3(1.0, 1.3, 1.0))) * 0.77);
+
+  // rough glacial walls, scallops and ledges
+  d += (noise(p * 0.35) - 0.5) * 2.1;
+  d += (noise(p * 1.1) - 0.5) * 0.55;
+  d += abs(noise(p * 2.4) - 0.5) * 0.22;
+  d += sin(p.y * 5.0 + noise(p * 0.5) * 6.0) * 0.045;
+
+  // skylights
+  float hd = holeDist(p) + (noise(p * 0.9) - 0.5) * 0.9;
+  d = max(d, min(hd, p.y - cy));
+
+  // floor
+  d = min(d, p.y - floorH(p.xz));
+
+  // formations
+  float s = bigSpikes(p);
+  s = min(s, icicles(p));
+  s = min(s, crystals(p));
+  s = min(s, arches(p));
+  s += (noise(p * 3.3) - 0.5) * 0.055;
+  return min(d, s);
+}
+
+vec3 calcNormal(vec3 p, float e) {
+  vec3 n = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    vec3 k = 2.0 * vec3(((i + 3) >> 1) & 1, (i >> 1) & 1, i & 1) - 1.0;
+    n += k * map(p + k * e);
+  }
+  return normalize(n);
+}
+
+vec3 bumpNormal(vec3 p, vec3 n, float amt) {
+  const float e = 0.03;
+  vec3 s = p * 5.5;
+  float c = noise(s) + 0.5 * noise(s * 2.7);
+  vec3 g;
+  g.x = noise(s + vec3(e * 5.5, 0, 0)) + 0.5 * noise((s + vec3(e * 5.5, 0, 0)) * 2.7) - c;
+  g.y = noise(s + vec3(0, e * 5.5, 0)) + 0.5 * noise((s + vec3(0, e * 5.5, 0)) * 2.7) - c;
+  g.z = noise(s + vec3(0, 0, e * 5.5)) + 0.5 * noise((s + vec3(0, 0, e * 5.5)) * 2.7) - c;
+  g -= n * dot(g, n);
+  return normalize(n - g * amt);
+}
+
+// ---------------------------------------------------------------
+// Lighting helpers
+// ---------------------------------------------------------------
+vec3 skyColor(vec3 rd) {
+  float s = max(dot(rd, SUN), 0.0);
+  vec3 col = mix(vec3(0.75, 0.86, 1.0), SKYCOL, clamp(rd.y, 0.0, 1.0));
+  col *= 1.5 + 0.5 * fbm(rd * 5.0 + vec3(uTime * 0.02));
+  col += SUNCOL * (pow(s, 900.0) * 12.0 + pow(s, 24.0) * 0.5);
+  return col;
+}
+
+float sunShadow(vec3 p) {
+  float b = beam(p);
+  if (b < 0.01) return 0.0;
+  float t = 0.12;
+  float vis = 1.0;
+  for (int i = 0; i < 14; i++) {
+    float h = map(p + SUN * t);
+    vis = min(vis, clamp(6.0 * h / t, 0.0, 1.0));
+    t += clamp(h, 0.18, 0.9);
+    if (vis < 0.02 || t > 8.0) break;
+  }
+  return vis * b;
+}
+
+float ambientOcc(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float w = 1.0;
+  for (int i = 1; i <= 4; i++) {
+    float h = 0.16 * float(i * i) * 0.6;
+    occ += w * clamp((h - map(p + n * h)) / h, 0.0, 1.0);
+    w *= 0.65;
+  }
+  return clamp(1.0 - occ * 0.48, 0.05, 1.0);
+}
+
+// Estimate how much solid ice lies behind a surface point
+float thickness(vec3 p, vec3 n, vec3 dir) {
+  vec3 d = normalize(dir - n * 1.4);
+  float th = 0.0;
+  for (int i = 1; i <= 4; i++) {
+    float h = 0.14 * float(i);
+    th += clamp(-map(p + d * h) * 6.0, 0.0, 1.0) * 0.28;
+  }
+  return th;
+}
+
+// Internal bubbles and fracture planes, seen with parallax
+vec3 interiorDetail(vec3 p, vec3 rd, vec3 n) {
+  vec3 inside = refract(rd, n, 0.763);
+  float cracks = 0.0;
+  float bubbles = 0.0;
+  for (int i = 0; i < 5; i++) {
+    float depth = 0.07 + float(i) * 0.17;
+    vec3 q = p + inside * depth;
+    float fade = exp(-float(i) * 0.45);
+    float c = abs(noise(q * 1.25 + noise(q * 3.0) * 0.45) - 0.5);
+    float mask = smoothstep(0.48, 0.72, noise(q * 0.6 + 9.0));
+    cracks += smoothstep(0.022, 0.0, c) * mask * fade;
+    bubbles += smoothstep(0.80, 0.93, noise(q * 11.0)) * fade;
+  }
+  return vec3(cracks, bubbles, 0.0);
+}
+
+float ggx(vec3 n, vec3 v, vec3 l, float rough) {
+  vec3 h = normalize(v + l);
+  float a = rough * rough;
+  float a2 = a * a;
+  float nh = max(dot(n, h), 0.0);
+  float den = nh * nh * (a2 - 1.0) + 1.0;
+  float D = a2 / (3.14159 * den * den + 1e-5);
+  float F = 0.02 + 0.98 * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+  return min(D * F * max(dot(n, l), 0.0), 12.0);
+}
+
+// ---------------------------------------------------------------
+// Ice material
+// ---------------------------------------------------------------
+vec3 shadeIce(vec3 p, vec3 rd, vec3 n, float full) {
+  vec3 v = -rd;
+  float occ = ambientOcc(p, n);
+  float sh = full > 0.5 ? sunShadow(p + n * 0.05) : beam(p);
+
+  // dense blue glacier ice versus milky white ice
+  float milk = smoothstep(0.40, 0.72, fbm(p * 0.55));
+  float frost = smoothstep(0.55, 0.92, n.y + (noise(p * 4.0) - 0.5) * 0.5);
+
+  // light transmitted through the body of the ice
+  float th = thickness(p, n, SUN);
+  vec3 trans = exp(-ABSORB * (0.35 + th * 2.6));
+  float glacier = smoothstep(0.25, 0.85, noise(p * 0.19 + 4.0));
+  float height = clamp((p.y + 1.0) / 8.0, 0.0, 1.0);
+  vec3 inner = trans * (0.24 + 1.15 * glacier + 0.45 * height);
+  inner *= 0.35 + 0.65 * occ;
+
+  // forward scattering when a skylight is behind the ice
+  float backlit = beam(p - n * 0.9 + SUN * 0.8);
+  float fwdS = pow(max(dot(rd, SUN), 0.0), 3.0);
+  inner += trans * SUNCOL * backlit * (0.55 + 2.2 * fwdS) * (1.0 - th * 0.55);
+  inner += trans * SUNCOL * beam(p + n * 1.5) * 0.35;
+
+  // lamp light scattering inside
+  float dist = length(p - uPos);
+  float atten = uLamp / (1.0 + 0.09 * dist * dist);
+  inner += vec3(0.10, 0.42, 0.60) * atten * max(dot(n, v), 0.0) * (0.35 + 0.5 * (1.0 - th));
+
+  vec3 det = interiorDetail(p, rd, n);
+  vec3 tint = exp(-ABSORB * 0.25);
+  inner += det.x * tint * (0.14 + sh * 0.7 + atten * 0.35);
+  inner += det.y * tint * (0.08 + sh * 0.4 + atten * 0.2);
+
+  // surface diffuse for milky and frosted ice
+  vec3 amb = mix(vec3(0.035, 0.085, 0.14), vec3(0.22, 0.42, 0.62), 0.5 + 0.5 * n.y) * occ;
+  float wrap = clamp((dot(n, SUN) + 0.4) / 1.4, 0.0, 1.0);
+  vec3 diff = amb + SUNCOL * sh * wrap * 1.7;
+  diff += vec3(0.75, 0.88, 1.0) * atten * max(dot(n, v), 0.0) * 0.55;
+
+  vec3 col = mix(inner, diff * vec3(0.55, 0.76, 0.90), milk * 0.62);
+  col = mix(col, diff * vec3(0.90, 0.95, 1.0), frost * 0.85);
+
+  // wet polished highlights
+  float rough = mix(0.13, 0.55, max(frost, milk * 0.5));
+  col += SUNCOL * ggx(n, v, SUN, rough) * sh * 2.4;
+  col += vec3(0.8, 0.92, 1.0) * ggx(n, v, v, rough) * atten * 0.7;
+  vec3 fake = normalize(vec3(-0.6, 0.35, -0.7));
+  col += vec3(0.15, 0.45, 0.70) * ggx(n, v, fake, 0.25) * occ * 0.35;
+
+  // sparkling frost grains
+  vec3 g = floor(p * 38.0);
+  float spark = rnd(int(g.x), int(g.y), int(g.z));
+  float facet = pow(max(sin(spark * 80.0 + dot(v, vec3(23.0, 17.0, 29.0))), 0.0), 40.0);
+  col += step(0.94, spark) * facet * (sh * 2.0 + atten * 0.6) * (0.3 + frost) * exp(-dist * 0.12);
+  return col;
+}
+
+// ---------------------------------------------------------------
+// 2.5D water surface : waves plus ripples from drips
+// ---------------------------------------------------------------
+float waveHeight(vec2 p) {
+  float h = (noise(vec3(p * 1.3, uTime * 0.35)) - 0.5) * 0.018;
+  h += (noise(vec3(p.yx * 3.7, uTime * 0.6)) - 0.5) * 0.006;
+  for (int i = 0; i < 24; i++) {
+    vec4 r = uRipples[i];
+    float age = uTime - r.z;
+    if (r.w <= 0.0 || age < 0.0 || age > 3.5) continue;
+    float d = length(p - r.xy);
+    float x = d - age * 0.85;
+    float env = exp(-x * x * 38.0) * exp(-age * 1.25) / (1.0 + d);
+    h += sin(x * 34.0) * env * 0.022 * r.w;
+  }
+  return h;
+}
+
+vec3 waterNormal(vec2 p) {
+  const float e = 0.025;
+  float c = waveHeight(p);
+  float dx = waveHeight(p + vec2(e, 0.0)) - c;
+  float dz = waveHeight(p + vec2(0.0, e)) - c;
+  return normalize(vec3(-dx, e, -dz));
+}
+
+float caustics(vec2 p) {
+  float a = noise(vec3(p * 2.2, uTime * 0.45));
+  float b = noise(vec3(p * 2.2 + 13.0, uTime * 0.38));
+  return pow(1.0 - abs(a - b), 9.0);
+}
+
+// Light seen looking down into a pool
+vec3 underWater(vec3 p, vec3 rd, vec3 n) {
+  vec3 rr = refract(rd, n, 0.75);
+  float depth = max(-floorH(p.xz), 0.0);
+  float t = depth / max(-rr.y, 0.15);
+  for (int i = 0; i < 3; i++) {
+    vec3 q = p + rr * t;
+    t += (q.y - floorH(q.xz)) / max(-rr.y, 0.25) * 0.65;
+    t = max(t, 0.0);
+  }
+  vec3 b = p + rr * t;
+  float sh = beam(b);
+  float dist = length(b - uPos);
+  float atten = uLamp / (1.0 + 0.09 * dist * dist);
+
+  float stones = fbm(b * 2.6);
+  vec3 bed = mix(vec3(0.07, 0.22, 0.30), vec3(0.50, 0.70, 0.76), stones);
+  float veins = smoothstep(0.03, 0.0, abs(noise(b * 1.7) - 0.5));
+  bed += veins * vec3(0.25, 0.4, 0.45);
+
+  vec3 light = vec3(0.16, 0.32, 0.46);
+  light += SUNCOL * sh * (0.8 + 4.0 * caustics(b.xz));
+  light += vec3(0.6, 0.8, 1.0) * atten * (0.45 + 0.5 * caustics(b.xz));
+  vec3 col = bed * light;
+
+  vec3 ext = exp(-vec3(1.3, 0.38, 0.22) * t * 1.15);
+  vec3 scatter = vec3(0.008, 0.085, 0.125) * (1.0 + beam(p - vec3(0, 0.3, 0)) * 3.0);
+  return col * ext + scatter * (1.0 - ext.g);
+}
+
+// ---------------------------------------------------------------
+// Ray marching and atmosphere
+// ---------------------------------------------------------------
+float march(vec3 ro, vec3 rd, int steps, float tmax, out int kind) {
+  float t = 0.03;
+  kind = 0;
+  for (int i = 0; i < steps; i++) {
+    vec3 p = ro + rd * t;
+    if (p.y > 17.0) {
+      kind = 2;
+      return t;
+    }
+    float d = map(p);
+    if (d < 0.0016 * t + 0.001) {
+      kind = 1;
+      return t;
+    }
+    t += d * 0.72;
+    if (t > tmax) return tmax;
+  }
+  kind = t < tmax * 0.6 ? 1 : 0;
+  return t;
+}
+
+vec3 fogColor(vec3 rd) {
+  float up = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  return mix(vec3(0.006, 0.030, 0.055), vec3(0.075, 0.190, 0.290), up);
+}
+
+vec3 volumetrics(vec3 ro, vec3 rd, float tmax, float jitter) {
+  float len = min(tmax, 45.0);
+  float dt = len / float(uVolSteps);
+  float mu = dot(rd, SUN);
+  float g = 0.55;
+  float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < uVolSteps; i++) {
+    float t = (float(i) + jitter) * dt;
+    vec3 p = ro + rd * t;
+    float b = beam(p);
+    if (b > 0.0) {
+      float dust = noise(p * 0.9 + vec3(0.0, uTime * 0.12, uTime * 0.05));
+      float streak = noise((p - SUN * dot(p, SUN)) * 2.3);
+      acc += SUNCOL * b * (0.25 + dust * 0.9) * (0.35 + streak * 1.3) * exp(-t * 0.028) * dt;
+    }
+  }
+  return acc * phase * 0.028;
+}
+
+// ---------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------
+void main() {
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+  vec3 ro = uPos;
+  vec3 rd = normalize(uFwd * uFocal + uRight * uv.x + uUp * uv.y);
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+
+  vec3 col = vec3(0.0);
+  vec3 through = vec3(1.0);
+  float firstT = FAR;
+  vec3 ro0 = ro;
+  vec3 rd0 = rd;
+
+  // bounce 0 is the camera ray, bounce 1 is the mirror reflection
+  for (int bounce = 0; bounce < 2; bounce++) {
+    int kind = 0;
+    int steps = bounce == 0 ? uSteps : uSteps / 3;
+    float tmax = bounce == 0 ? FAR : 30.0;
+    float t = march(ro, rd, steps, tmax, kind);
+
+    float tw = (rd.y < -0.001 && ro.y > 0.0) ? -ro.y / rd.y : 1e5;
+    bool water = tw < t && floorH(ro.xz + rd.xz * tw) < 0.0;
+    if (water) t = tw;
+    if (bounce == 0) firstT = t;
+
+    vec3 p = ro + rd * t;
+    float fog = 1.0 - exp(-t * 0.026);
+    vec3 fc = fogColor(rd);
+
+    if (water) {
+      vec3 n = waterNormal(p.xz);
+      float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, -rd), 0.0, 1.0), 5.0);
+      vec3 below = underWater(p, rd, n);
+      vec3 surf = below * (1.0 - fres);
+      surf += SUNCOL * ggx(n, -rd, SUN, 0.09) * beam(p) * 2.0;
+      // thin frozen rim around the pool edges
+      float rim = smoothstep(-0.09, 0.0, floorH(p.xz) + (noise(p * 7.0) - 0.5) * 0.08);
+      surf = mix(surf, vec3(0.30, 0.50, 0.62) * (0.5 + beam(p)), rim * 0.7);
+      col += through * mix(surf, fc, fog);
+      through *= fres * (1.0 - fog) * (1.0 - rim * 0.7);
+      ro = p + vec3(0.0, 0.015, 0.0);
+      rd = reflect(rd, n);
+      rd.y = abs(rd.y);
+      if (bounce == 1) col += through * fc;
+      continue;
+    }
+
+    if (kind == 2) {
+      col += through * skyColor(rd);
+      break;
+    }
+    if (kind == 0) {
+      col += through * fc;
+      break;
+    }
+
+    vec3 n = calcNormal(p, 0.004 + 0.0012 * t);
+    if (t < 22.0) n = bumpNormal(p, n, 0.16 * (1.0 - t / 22.0));
+    if (dot(n, rd) > 0.0) n = normalize(n - rd * dot(n, rd) * 1.05);
+
+    vec3 surf = shadeIce(p, rd, n, bounce == 0 ? 1.0 : 0.0);
+    float fres = 0.018 + 0.982 * pow(1.0 - clamp(dot(n, -rd), 0.0, 1.0), 5.0);
+
+    if (bounce == 0) {
+      col += through * mix(surf * (1.0 - fres), fc, fog);
+      through *= fres * (1.0 - fog);
+      ro = p + n * 0.03;
+      rd = reflect(rd, n);
+    } else {
+      col += through * mix(surf, fc, fog);
+    }
+  }
+
+  col += volumetrics(ro0, rd0, firstT, jitter);
+  fragColor = vec4(max(col, 0.0), firstT);
+}
+</script>
+
+<!-- ============================================================ -->
+<!-- POST PROCESS : upscale, grade, vignette, grain (no bloom)    -->
+<!-- ============================================================ -->
+<script id="fsPost" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+
+uniform sampler2D uScene;
+uniform vec2 uOut;
+uniform float uTime;
+out vec4 fragColor;
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 tap(vec2 uv) {
+  return aces(texture(uScene, uv).rgb * 0.95);
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uOut;
+  vec2 px = 1.0 / vec2(textureSize(uScene, 0));
+  vec3 c = tap(uv);
+  vec3 n = tap(uv + vec2(0.0, px.y));
+  vec3 s = tap(uv - vec2(0.0, px.y));
+  vec3 e = tap(uv + vec2(px.x, 0.0));
+  vec3 w = tap(uv - vec2(px.x, 0.0));
+  // contrast-limited sharpening
+  vec3 lo = min(c, min(min(n, s), min(e, w)));
+  vec3 hi = max(c, max(max(n, s), max(e, w)));
+  vec3 col = clamp(c + (c * 4.0 - n - s - e - w) * 0.16, lo, hi);
+
+  col = pow(col, vec3(1.0 / 2.2));
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(lum), col, 1.06);
+  col = mix(col, col * col * (3.0 - 2.0 * col), 0.18);
+  col *= mix(vec3(0.93, 1.0, 1.07), vec3(1.04, 1.0, 0.95), smoothstep(0.35, 0.9, lum));
+
+  vec2 q = uv - 0.5;
+  col *= 1.0 - dot(q, q) * 0.55;
+  float grain = fract(sin(dot(gl_FragCoord.xy + fract(uTime) * 91.7, vec2(12.9898, 78.233))) * 43758.5453);
+  col += (grain - 0.5) * 0.022;
+  fragColor = vec4(col, 1.0);
+}
+</script>
+
+<!-- ============================================================ -->
+<!-- PARTICLES : ice crystals, water drops and splashes           -->
+<!-- ============================================================ -->
+<script id="vsPart" type="x-shader/x-vertex">#version 300 es
+precision highp float;
+
+layout(location = 0) in vec4 aPos;    // xyz position, w size
+layout(location = 1) in vec4 aData;   // type, spin, alpha, stretch
+
+uniform vec3 uPos;
+uniform vec3 uFwd;
+uniform vec3 uRight;
+uniform vec3 uUp;
+uniform float uFocal;
+uniform float uAspect;
+
+out vec2 vUv;
+out vec4 vData;
+out float vDist;
+out vec3 vWorld;
+
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1) * 2.0 - 1.0;
+  vec3 toCam = normalize(uPos - aPos.xyz);
+  vec3 side = normalize(cross(vec3(0.0, 1.0, 0.0), toCam) + vec3(1e-4));
+  vec3 up = aData.x > 0.5 && aData.x < 1.5 ? vec3(0.0, 1.0, 0.0) : cross(toCam, side);
+  vec3 world = aPos.xyz + (side * corner.x + up * corner.y * aData.w) * aPos.w;
+  vec3 v = world - uPos;
+  float zc = dot(v, uFwd);
+  gl_Position = vec4(dot(v, uRight) * uFocal / uAspect, dot(v, uUp) * uFocal, 0.0, zc);
+  vUv = corner;
+  vData = aData;
+  vDist = length(v);
+  vWorld = aPos.xyz;
+}
+</script>
+
+<script id="fsPart" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+
+uniform sampler2D uScene;
+uniform vec2 uOut;
+uniform float uTime;
+uniform float uLamp;
+
+in vec2 vUv;
+in vec4 vData;
+in float vDist;
+in vec3 vWorld;
+out vec4 fragColor;
+
+const vec3 SUN = vec3(0.2453, 0.9113, 0.3308);
+
+void main() {
+  vec2 suv = gl_FragCoord.xy / uOut;
+  float depth = texture(uScene, suv).a;
+  if (vDist > depth + 0.05) discard;
+
+  float light = 0.35 + uLamp * 1.2 / (1.0 + 0.12 * vDist * vDist);
+
+  if (vData.x < 0.5) {
+    // six-armed falling ice crystal with turning facets
+    float c = cos(vData.y);
+    float s = sin(vData.y);
+    vec2 p = mat2(c, -s, s, c) * vUv;
+    p.x /= 0.35 + 0.65 * abs(cos(vData.y * 0.7));
+    float r = length(p);
+    float a = atan(p.y, p.x);
+    a = mod(a, 1.0472) - 0.5236;
+    vec2 k = vec2(cos(a), abs(sin(a))) * r;
+    float arm = smoothstep(0.085, 0.02, k.y) * step(k.x, 0.95);
+    float br = smoothstep(0.08, 0.02, abs(k.y - (k.x - 0.48) * 0.8)) * step(0.48, k.x) * step(k.x, 0.75);
+    float core = smoothstep(0.26, 0.14, r);
+    float shape = max(max(arm, br), core);
+    float glint = pow(max(sin(uTime * 2.3 + vData.y * 3.0), 0.0), 16.0);
+    vec3 col = vec3(0.70, 0.88, 1.0) * (light + glint * 0.9);
+    fragColor = vec4(col, shape * vData.z);
+  } else if (vData.x < 1.5) {
+    // water drop : a tiny lens that refracts the scene behind it
+    vec2 p = vUv;
+    p.x *= 1.0 + max(p.y, 0.0) * 1.3;
+    float r = length(p);
+    if (r > 1.0) discard;
+    vec3 n = vec3(p, sqrt(max(1.0 - r * r, 0.0)));
+    vec3 bg = texture(uScene, suv - n.xy * 0.018).rgb;
+    bg = bg / (1.0 + bg);
+    bg = pow(bg, vec3(1.0 / 2.2));
+    float spec = pow(max(dot(n, normalize(vec3(-0.35, 0.55, 0.75))), 0.0), 40.0);
+    float rim = pow(1.0 - n.z, 2.0);
+    vec3 col = bg * vec3(0.9, 1.05, 1.15) + vec3(0.6, 0.8, 1.0) * rim * 0.55 + spec;
+    fragColor = vec4(col, smoothstep(1.0, 0.75, r) * vData.z);
+  } else {
+    // splash spray
+    float r = length(vUv);
+    float a = smoothstep(1.0, 0.2, r) * vData.z;
+    fragColor = vec4(vec3(0.72, 0.88, 1.0) * light * 1.3, a);
+  }
+}
+</script>
+
+<script>
+"use strict";
+
+// =================================================================
+// CONSTANTS AND UTILITIES
+// =================================================================
+const SUN = [0.2453, 0.9113, 0.3308];
+const HOLE_GAP = 22;
+const ROOM_GAP = 38;
+const ARCH_GAP = 31;
+
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const rand = (a, b) => a + Math.random() * (b - a);
+const $ = (id) => document.getElementById(id);
+
+function fail(message) {
+  $("loading").style.display = "flex";
+  $("loading").style.opacity = 1;
+  $("loadText").textContent = message;
+  throw new Error(message);
+}
+
+// =================================================================
+// NOISE VOLUME (shared between CPU and GPU)
+// =================================================================
+const NOISE = new Uint8Array(64 * 64 * 64);
+
+(function buildNoise() {
+  let seed = 1337;
+  for (let i = 0; i < NOISE.length; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    NOISE[i] = (seed >>> 0) & 255;
+  }
+})();
+
+function rnd(x, y, z) {
+  return NOISE[((z & 63) << 12) | ((y & 63) << 6) | (x & 63)] / 255;
+}
+
+function noise(x, y, z) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  let fx = x - ix;
+  let fy = y - iy;
+  let fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx);
+  fy = fy * fy * (3 - 2 * fy);
+  fz = fz * fz * (3 - 2 * fz);
+  const a = mix(rnd(ix, iy, iz), rnd(ix + 1, iy, iz), fx);
+  const b = mix(rnd(ix, iy + 1, iz), rnd(ix + 1, iy + 1, iz), fx);
+  const c = mix(rnd(ix, iy, iz + 1), rnd(ix + 1, iy, iz + 1), fx);
+  const d = mix(rnd(ix, iy + 1, iz + 1), rnd(ix + 1, iy + 1, iz + 1), fx);
+  return mix(mix(a, b, fy), mix(c, d, fy), fz);
+}
+
+// =================================================================
+// WORLD : CPU mirror of the shader's distance field
+// =================================================================
+const pathX = (z) => 9 * Math.sin(z * 0.045) + 4 * Math.sin(z * 0.11 + 1.3);
+const pathY = (z) => 2.3 + 0.5 * Math.sin(z * 0.07);
+
+function caveW(z) {
+  const s = 0.5 + 0.5 * Math.sin(z * 0.058 + 0.9);
+  return 5.5 + 6 * s * s + 0.6 * Math.sin(z * 0.17);
+}
+
+function caveH(z) {
+  const s = 0.5 + 0.5 * Math.sin(z * 0.058 + 1.3);
+  return 4.8 + 3.4 * s * s + 0.4 * Math.sin(z * 0.13);
+}
+
+function floorH(x, z) {
+  const a = noise(x * 0.17, 0.5, z * 0.17);
+  const b = noise(x * 0.6, 7.5, z * 0.6);
+  return -0.25 + (a - 0.5) * 2.6 + (b - 0.5) * 0.4;
+}
+
+function ceilAt(x, z) {
+  const dx = (x - pathX(z)) / caveW(z);
+  return pathY(z) + caveH(z) * Math.sqrt(Math.max(0, 1 - dx * dx));
+}
+
+function holeInfo(k) {
+  const z = (k + 0.5) * HOLE_GAP + (rnd(k, 3, 7) - 0.5) * 8;
+  const x = pathX(z) + (rnd(k, 9, 2) - 0.5) * caveW(z) * 0.8;
+  const y = pathY(z) + caveH(z) * 0.8;
+  const r = 0.9 + rnd(k, 5, 11) * 1.5;
+  return { x, y, z, r };
+}
+
+function holeDist(x, y, z) {
+  const zr = z - (SUN[2] / SUN[1]) * (y - 7.5);
+  const h = holeInfo(Math.floor(zr / HOLE_GAP));
+  const qx = x - h.x;
+  const qy = y - h.y;
+  const qz = z - h.z;
+  const d = qx * SUN[0] + qy * SUN[1] + qz * SUN[2];
+  return h.r - Math.hypot(qx - SUN[0] * d, qy - SUN[1] * d, qz - SUN[2] * d);
+}
+
+function spikeDist(x, y, z, cx, cz, baseY, dir, len, rad) {
+  const t = clamp(((y - baseY) * dir) / len, 0, 1);
+  let r = mix(rad, 0.012, Math.pow(t, 0.75));
+  r *= 1 + 0.11 * Math.sin(t * len * 11 + cx * 7) * (1 - t);
+  return Math.hypot(x - cx, y - (baseY + dir * t * len), z - cz) - r;
+}
+
+function bigSpikes(x, y, z) {
+  const S = 2.8;
+  const ix = Math.floor(x / S);
+  const iz = Math.floor(z / S);
+  const mx = (ix + 0.5) * S;
+  const mz = (iz + 0.5) * S;
+  let res = Math.max(S * 0.5 - Math.max(Math.abs(x - mx), Math.abs(z - mz)), 0) + 0.6;
+  const r0 = rnd(ix, 1, iz);
+  if (r0 > 0.58) return res;
+  const cx = mx + (rnd(ix, 2, iz) - 0.5) * 1.2;
+  const cz = mz + (rnd(ix, 3, iz) - 0.5) * 1.2;
+  if (Math.abs(cx - pathX(cz)) > caveW(cz) * 0.93) return res;
+  const top = ceilAt(cx, cz) + 0.8;
+  const r3 = rnd(ix, 4, iz);
+  const len = 1.2 + r3 * r3 * 3.4;
+  const rad = 0.22 + rnd(ix, 5, iz) * 0.3;
+  res = Math.min(res, spikeDist(x, y, z, cx, cz, top, -1, len, rad));
+  if (r0 < 0.3) {
+    const base = floorH(cx, cz) - 0.25;
+    const up = 0.7 + rnd(ix, 6, iz) * 1.9;
+    res = Math.min(res, spikeDist(x, y, z, cx, cz, base, 1, up, rad * 1.15));
+  }
+  if (r0 < 0.055 && Math.abs(cx - pathX(cz)) > 1.6) {
+    const base = floorH(cx, cz);
+    const t = clamp((y - base) / Math.max(top - base, 0.1), 0, 1);
+    const waist = 0.22 + 0.55 * Math.pow(Math.abs(t * 2 - 1), 2.5);
+    res = Math.min(res, Math.hypot(x - cx, z - cz) - waist - 0.04 * Math.sin(y * 7));
+  }
+  return res;
+}
+
+function archDist(x, y, z) {
+  const k = Math.floor(z / ARCH_GAP);
+  const az = (k + 0.5) * ARCH_GAP;
+  const edge = ARCH_GAP * 0.5 - Math.abs(z - az) + 0.5;
+  if (rnd(k, 41, 8) > 0.65) return edge;
+  const R = 0.82 * Math.min(caveW(az), caveH(az));
+  const ring = Math.hypot(x - pathX(az), y - (pathY(az) - 0.6)) - R;
+  const d = Math.hypot(ring, z - az) - 0.28 - 0.35 * noise(x * 1.4, y * 1.4, z * 1.4);
+  return Math.min(d, edge);
+}
+
+function wallDist(x, y, z) {
+  const cx = pathX(z);
+  const cy = pathY(z);
+  const w = caveW(z);
+  const h = caveH(z);
+  let d = (1 - Math.hypot((x - cx) / w, (y - cy) / h)) * Math.min(w, h);
+
+  const k = Math.floor(z / ROOM_GAP);
+  const zc = (k + 0.5) * ROOM_GAP + (rnd(k, 51, 1) - 0.5) * 6;
+  const side = rnd(k, 52, 1) > 0.5 ? 1 : -1;
+  const rx = pathX(zc) + side * (caveW(zc) + 2.2);
+  const ry = pathY(zc) + 0.4;
+  const rr = 3.6 + rnd(k, 53, 1) * 2.6;
+  d = Math.max(d, (rr - Math.hypot(x - rx, (y - ry) * 1.3, z - zc)) * 0.77);
+
+  d += (noise(x * 0.35, y * 0.35, z * 0.35) - 0.5) * 2.1;
+  d += (noise(x * 1.1, y * 1.1, z * 1.1) - 0.5) * 0.55;
+  d += Math.abs(noise(x * 2.4, y * 2.4, z * 2.4) - 0.5) * 0.22;
+
+  const hd = holeDist(x, y, z) + (noise(x * 0.9, y * 0.9, z * 0.9) - 0.5) * 0.9;
+  return Math.max(d, Math.min(hd, y - cy));
+}
+
+// Full collision distance (floor handled separately by the walker)
+function solidDist(x, y, z) {
+  let d = wallDist(x, y, z);
+  d = Math.min(d, bigSpikes(x, y, z));
+  d = Math.min(d, archDist(x, y, z));
+  return d;
+}
+
+function gradient(x, y, z) {
+  const e = 0.08;
+  const gx = solidDist(x + e, y, z) - solidDist(x - e, y, z);
+  const gy = solidDist(x, y + e, z) - solidDist(x, y - e, z);
+  const gz = solidDist(x, y, z + e) - solidDist(x, y, z - e);
+  const l = Math.hypot(gx, gy, gz) || 1;
+  return [gx / l, gy / l, gz / l];
+}
+
+// =================================================================
+// WEBGL SETUP
+// =================================================================
+const canvas = $("gl");
+const gl = canvas.getContext("webgl2", {
+  antialias: false,
+  alpha: false,
+  powerPreference: "high-performance",
+  preserveDrawingBuffer: true
+});
+
+if (!gl) fail("WebGL2 is not available in this browser.");
+if (!gl.getExtension("EXT_color_buffer_float")) {
+  fail("This GPU or browser cannot render to floating point textures.");
+}
+
+function compile(type, id) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, $(id).textContent.trim());
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    fail("Shader error in " + id + ":\n" + gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+
+function createProgram(vsId, fsId, names) {
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, vsId));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fsId));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    fail("Link error:\n" + gl.getProgramInfoLog(program));
+  }
+  const u = {};
+  for (const name of names) {
+    u[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, u };
+}
+
+let sceneProg;
+let postProg;
+let partProg;
+let noiseTex;
+let sceneTex;
+let sceneFbo;
+let sceneTexB;
+let sceneFboB;
+let partVao;
+let partBuffer;
+let emptyVao;
+
+function createNoiseTexture() {
+  noiseTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, noiseTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 64, 64, 64, 0, gl.RED, gl.UNSIGNED_BYTE, NOISE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+}
+
+// =================================================================
+// QUALITY AND RENDER TARGETS
+// =================================================================
+const QUALITY = [
+  { name: "Low",    scale: 0.34, steps: 72,  vol: 14 },
+  { name: "Medium", scale: 0.50, steps: 96,  vol: 24 },
+  { name: "High",   scale: 0.70, steps: 130, vol: 36 },
+  { name: "Ultra",  scale: 1.00, steps: 180, vol: 52 }
+];
+
+const settings = {
+  quality: 1,
+  dynamic: 1.0,
+  lamp: true,
+  tour: false,
+  muted: false
+};
+
+let renderW = 0;
+let renderH = 0;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const W = Math.floor(window.innerWidth * dpr);
+  const H = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  const q = QUALITY[settings.quality];
+  const scale = q.scale * settings.dynamic;
+  const rw = Math.max(240, Math.floor(W * scale));
+  const rh = Math.max(135, Math.floor(H * scale));
+  if (rw === renderW && rh === renderH) return;
+  renderW = rw;
+  renderH = rh;
+
+  if (sceneTex) gl.deleteTexture(sceneTex);
+  if (sceneTexB) gl.deleteTexture(sceneTexB);
+  if (sceneFbo) gl.deleteFramebuffer(sceneFbo);
+  if (sceneFboB) gl.deleteFramebuffer(sceneFboB);
+
+  function targetTexture() {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, rw, rh, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  function targetFramebuffer(tex) {
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return fbo;
+  }
+
+  sceneTex = targetTexture();
+  sceneFbo = targetFramebuffer(sceneTex);
+  sceneTexB = targetTexture();
+  sceneFboB = targetFramebuffer(sceneTexB);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+// =================================================================
+// CAMERA AND INPUT
+// =================================================================
+const cam = {
+  pos: [pathX(0), 2.0, 0],
+  vel: [0, 0, 0],
+  yaw: Math.atan2(pathX(4) - pathX(0), 4),
+  pitch: 0.06,
+  lift: 0,
+  bob: 0,
+  fwd: [0, 0, 1],
+  right: [1, 0, 0],
+  up: [0, 1, 0],
+  focal: 1.25
+};
+const keys = {};
+
+function updateBasis() {
+  const cp = Math.cos(cam.pitch);
+  const sp = Math.sin(cam.pitch);
+  const cy = Math.cos(cam.yaw);
+  const sy = Math.sin(cam.yaw);
+  cam.fwd = [sy * cp, sp, cy * cp];
+  cam.right = [cy, 0, -sy];
+  cam.up = [-sy * sp, cp, -cy * sp];
+}
+
+function onKeyDown(event) {
+  keys[event.code] = true;
+  if (event.code === "Space" || event.code.startsWith("Arrow")) {
+    event.preventDefault();
+  }
+  if (event.repeat) return;
+  switch (event.code) {
+    case "KeyF":
+      settings.lamp = !settings.lamp;
+      break;
+    case "KeyT":
+      settings.tour = !settings.tour;
+      break;
+    case "KeyL":
+      document.body.classList.toggle("letterbox");
+      break;
+    case "KeyM":
+      settings.muted = !settings.muted;
+      audio.setMuted(settings.muted);
+      break;
+    case "KeyH":
+      for (const id of ["help", "stats", "map"]) {
+        $(id).classList.toggle("hidden");
+      }
+      break;
+    case "KeyP":
+      saveScreenshot();
+      break;
+    case "Digit1":
+    case "Digit2":
+    case "Digit3":
+    case "Digit4":
+      settings.quality = Number(event.code.slice(-1)) - 1;
+      settings.dynamic = 1;
+      break;
+  }
+}
+
+function setupInput() {
+  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", (e) => {
+    keys[e.code] = false;
+  });
+  window.addEventListener("blur", () => {
+    for (const k in keys) keys[k] = false;
+  });
+  canvas.addEventListener("click", () => {
+    audio.start();
+    canvas.requestPointerLock();
+  });
+  document.addEventListener("mousemove", (e) => {
+    if (document.pointerLockElement !== canvas) return;
+    cam.yaw += e.movementX * 0.0022;
+    cam.pitch = clamp(cam.pitch - e.movementY * 0.0022, -1.45, 1.45);
+  });
+}
+
+function saveScreenshot() {
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "ice_cave.png";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+}
+
+// =================================================================
+// MOVEMENT AND COLLISION
+// =================================================================
+function angleDiff(a, b) {
+  return Math.atan2(Math.sin(a - b), Math.cos(a - b));
+}
+
+function updateTour(dt, time) {
+  const z = cam.pos[2];
+  const ahead = z + 5;
+  const tx = pathX(ahead) + Math.sin(time * 0.21) * 0.6;
+  const wantYaw = Math.atan2(tx - cam.pos[0], ahead - z);
+  cam.yaw += angleDiff(wantYaw, cam.yaw) * Math.min(1, dt * 1.4);
+  const wantPitch = 0.1 + Math.sin(time * 0.17) * 0.2;
+  cam.pitch += (wantPitch - cam.pitch) * Math.min(1, dt * 0.8);
+  cam.vel[0] += ((pathX(z + 1.5) - cam.pos[0]) * 1.1 - cam.vel[0]) * Math.min(1, dt * 2);
+  cam.vel[2] += (1.5 - cam.vel[2]) * Math.min(1, dt * 2);
+}
+
+function updateManual(dt) {
+  const turn = 1.7 * dt;
+  if (keys.ArrowLeft) cam.yaw -= turn;
+  if (keys.ArrowRight) cam.yaw += turn;
+  if (keys.ArrowUp) cam.pitch = Math.min(1.45, cam.pitch + turn);
+  if (keys.ArrowDown) cam.pitch = Math.max(-1.45, cam.pitch - turn);
+
+  let f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  let s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const len = Math.hypot(f, s) || 1;
+  f /= len;
+  s /= len;
+  const speed = keys.ShiftLeft || keys.ShiftRight ? 7.5 : 3.2;
+  const sy = Math.sin(cam.yaw);
+  const cy = Math.cos(cam.yaw);
+  const wx = (sy * f + cy * s) * speed;
+  const wz = (cy * f - sy * s) * speed;
+  const k = Math.min(1, dt * 6);
+  cam.vel[0] += (wx - cam.vel[0]) * k;
+  cam.vel[2] += (wz - cam.vel[2]) * k;
+
+  if (keys.Space) cam.lift += 2.4 * dt;
+  if (keys.KeyC) cam.lift -= 2.4 * dt;
+  cam.lift = clamp(cam.lift, -0.9, 7);
+}
+
+function collide(p) {
+  const radius = 0.4;
+  for (let i = 0; i < 4; i++) {
+    const d = solidDist(p[0], p[1], p[2]);
+    if (d >= radius) break;
+    const g = gradient(p[0], p[1], p[2]);
+    const push = Math.min(radius - d, 0.25);
+    p[0] += g[0] * push;
+    p[1] += g[1] * push * 0.5;
+    p[2] += g[2] * push;
+  }
+}
+
+function updateCamera(dt, time) {
+  if (settings.tour) updateTour(dt, time);
+  else updateManual(dt);
+
+  const p = cam.pos;
+  p[0] += cam.vel[0] * dt;
+  p[2] += cam.vel[2] * dt;
+
+  const speed = Math.hypot(cam.vel[0], cam.vel[2]);
+  cam.bob += speed * dt * 2.3;
+  const ground = Math.max(floorH(p[0], p[2]), 0);
+  const target = ground + 1.55 + cam.lift + Math.sin(cam.bob) * 0.025 * Math.min(speed, 3);
+  p[1] += (target - p[1]) * Math.min(1, dt * 4);
+  collide(p);
+
+  // safety net : never let the viewer leave the main passage for good
+  if (solidDist(p[0], p[1], p[2]) < -0.35) {
+    p[0] = mix(p[0], pathX(p[2]), 0.15);
+    p[1] = mix(p[1], pathY(p[2]), 0.15);
+  }
+  p[1] = Math.max(p[1], ground + 0.3);
+  updateBasis();
+}
+
+// =================================================================
+// AUDIO : wind, ice drone and water drips
+// =================================================================
+const audio = (function () {
+  let ctx = null;
+  let master = null;
+  let muted = false;
+  let started = false;
+
+  function noiseBuffer(context) {
+    const len = context.sampleRate * 2;
+    const buffer = context.createBuffer(1, len, context.sampleRate);
+    const data = buffer.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      last = (last + 0.02 * white) / 1.02;
+      data[i] = last * 3.2;
+    }
+    return buffer;
+  }
+
+  function start() {
+    if (started) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    started = true;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 0.9;
+    master.connect(ctx.destination);
+
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuffer(ctx);
+    src.loop = true;
+    const band = ctx.createBiquadFilter();
+    band.type = "bandpass";
+    band.frequency.value = 420;
+    band.Q.value = 0.7;
+    const windGain = ctx.createGain();
+    windGain.gain.value = 0.09;
+    src.connect(band).connect(windGain).connect(master);
+    src.start();
+
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.07;
+    lfoGain.gain.value = 190;
+    lfo.connect(lfoGain).connect(band.frequency);
+    lfo.start();
+
+    const air = ctx.createBufferSource();
+    air.buffer = src.buffer;
+    air.loop = true;
+    const airFilter = ctx.createBiquadFilter();
+    airFilter.type = "highpass";
+    airFilter.frequency.value = 2400;
+    const airGain = ctx.createGain();
+    airGain.gain.value = 0.012;
+    air.connect(airFilter).connect(airGain).connect(master);
+    air.start();
+
+    const droneGain = ctx.createGain();
+    droneGain.gain.value = 0.0;
+    droneGain.gain.linearRampToValueAtTime(0.035, ctx.currentTime + 6);
+    droneGain.connect(master);
+    for (const [freq, detune] of [[46, 0], [69, 6], [92, -8]]) {
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      osc.detune.value = detune;
+      osc.connect(droneGain);
+      osc.start();
+    }
+    return ctx;
+  }
+
+  function drip(volume) {
+    if (!ctx || muted) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = 1200 + Math.random() * 1600;
+    filter.Q.value = 3;
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(900 + Math.random() * 900, t);
+    osc.frequency.exponentialRampToValueAtTime(240 + Math.random() * 160, t + 0.16);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.16 * volume, t + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+    osc.connect(filter).connect(gain).connect(master);
+    osc.start(t);
+    osc.stop(t + 0.34);
+  }
+
+  return {
+    start,
+    drip,
+    setMuted(value) {
+      muted = value;
+      if (master) master.gain.value = value ? 0 : 1;
+    }
+  };
+})();
+
+// =================================================================
+// PARTICLES AND DRIPS
+// =================================================================
+const MAX_PARTICLES = 420;
+const particles = [];
+const ripples = [];
+let rippleCursor = 0;
+
+function spawnCrystal() {
+  const p = cam.pos;
+  const ahead = 14;
+  particles.push({
+    type: 0,
+    x: p[0] + rand(-ahead, ahead),
+    y: rand(0.6, 7.5),
+    z: p[2] + rand(0, ahead * 1.6),
+    size: rand(0.012, 0.03),
+    spin: Math.random() * 6.28,
+    spinRate: rand(-0.8, 0.8),
+    vy: rand(-0.22, -0.06),
+    vx: rand(-0.05, 0.05),
+    vz: rand(-0.05, 0.05),
+    alpha: rand(0.25, 0.8),
+    stretch: 1,
+    life: 1
+  });
+}
+
+function spawnDrip() {
+  const p = cam.pos;
+  const x = pathX(p[2] + 6) + rand(-caveW(p[2] + 6) * 0.8, caveW(p[2] + 6) * 0.8);
+  const z = p[2] + rand(0, 16);
+  const yTop = ceilAt(x, z) - rand(0.1, 1.2);
+  particles.push({
+    type: 1,
+    x,
+    y: yTop,
+    z,
+    size: rand(0.016, 0.03),
+    spin: 0,
+    spinRate: 0,
+    vy: 0,
+    vx: 0,
+    vz: 0,
+    alpha: 0.95,
+    stretch: 2.1,
+    life: 1
+  });
+}
+
+function spawnSplash(x, y, z) {
+  for (let i = 0; i < 5; i++) {
+    particles.push({
+      type: 2,
+      x: x + rand(-0.03, 0.03),
+      y: y + rand(0, 0.05),
+      z: z + rand(-0.03, 0.03),
+      size: rand(0.012, 0.024),
+      spin: 0,
+      spinRate: 0,
+      vx: rand(-0.35, 0.35),
+      vy: rand(0.5, 1.5),
+      vz: rand(-0.35, 0.35),
+      alpha: 0.7,
+      stretch: 1,
+      life: 0.55
+    });
+  }
+}
+
+function addRipple(x, z, strength) {
+  ripples[rippleCursor % 24] = { x, z, t: time, s: strength };
+  rippleCursor++;
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    if (p.type === 0) {
+      p.spin += p.spinRate * dt;
+      p.x += p.vx * dt + Math.sin(time * 0.6 + p.z) * 0.02 * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      if (p.y < floorH(p.x, p.z) || solidDist(p.x, p.y, p.z) < 0.05) {
+        p.x = cam.pos[0] + rand(-14, 14);
+        p.y = rand(5, 8);
+        p.z = cam.pos[2] + rand(0, 22);
+      }
+    } else if (p.type === 1) {
+      p.vy -= 9.4 * dt;
+      p.y += p.vy * dt;
+      const surface = floorH(p.x, p.z);
+      if (p.y <= surface) {
+        spawnSplash(p.x, surface, p.z);
+        addRipple(p.x, p.z, 1);
+        audio.drip(clamp(1 - Math.hypot(p.x - cam.pos[0], p.z - cam.pos[2]) / 22, 0.15, 1));
+        particles.splice(i, 1);
+        continue;
+      }
+      if (p.y < cam.pos[1] - 1 && Math.hypot(p.x - cam.pos[0], p.z - cam.pos[2]) > 3) {
+        p.alpha = 0.8;
+      }
+    } else {
+      p.life -= dt;
+      p.vy -= 4.5 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+    }
+  }
+
+  while (particles.length > MAX_PARTICLES) particles.shift();
+  if (particles.filter((p) => p.type === 0).length < 130) spawnCrystal();
+  if (Math.random() < dt * 2.2) spawnDrip();
+}
+
+const partData = new Float32Array(MAX_PARTICLES * 8);
+
+function uploadParticles() {
+  let n = 0;
+  for (const p of particles) {
+    const o = n * 8;
+    partData[o] = p.x;
+    partData[o + 1] = p.y;
+    partData[o + 2] = p.z;
+    partData[o + 3] = p.size;
+    partData[o + 4] = p.type;
+    partData[o + 5] = p.spin;
+    partData[o + 6] = p.type === 2 ? clamp(p.life / 0.55, 0, 1) * p.alpha : p.alpha;
+    partData[o + 7] = p.stretch;
+    n++;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, partBuffer);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, partData.subarray(0, n * 8));
+  return n;
+}
+
+// =================================================================
+// RENDER LOOP
+// =================================================================
+let time = 0;
+let lastFrame = 0;
+let fpsAvg = 60;
+let frameCount = 0;
+let perfTimer = 0;
+
+let sceneInfo;
+let postInfo;
+let particleInfo;
+
+const rippleData = new Float32Array(96);
+
+function fillRipples() {
+  rippleData.fill(0);
+  for (let i = 0; i < 24 && i < ripples.length; i++) {
+    const r = ripples[i];
+    if (!r) continue;
+    rippleData[i * 4] = r.x;
+    rippleData[i * 4 + 1] = r.z;
+    rippleData[i * 4 + 2] = r.t;
+    rippleData[i * 4 + 3] = r.s;
+  }
+}
+
+function renderScene() {
+  const q = QUALITY[settings.quality];
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.viewport(0, 0, renderW, renderH);
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  gl.useProgram(sceneInfo.program);
+  const u = sceneInfo.u;
+
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, noiseTex);
+  gl.uniform1i(u.uNoise, 0);
+
+  gl.uniform2f(u.uRes, renderW, renderH);
+  gl.uniform1f(u.uTime, time);
+  gl.uniform3f(u.uPos, cam.pos[0], cam.pos[1], cam.pos[2]);
+  gl.uniform3f(u.uFwd, cam.fwd[0], cam.fwd[1], cam.fwd[2]);
+  gl.uniform3f(u.uRight, cam.right[0], cam.right[1], cam.right[2]);
+  gl.uniform3f(u.uUp, cam.up[0], cam.up[1], cam.up[2]);
+  gl.uniform1f(u.uFocal, cam.focal);
+  gl.uniform1f(u.uLamp, settings.lamp ? 1 : 0);
+  gl.uniform1i(u.uSteps, q.steps);
+  gl.uniform1i(u.uVolSteps, q.vol);
+  gl.uniform4fv(u.uRipples, rippleData);
+  gl.bindVertexArray(emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // particles composite into the same target, so the shading result is
+  // copied aside first : a texture can never be read while it is bound
+  const count = uploadParticles();
+  if (count > 0) {
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sceneFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sceneFboB);
+    gl.blitFramebuffer(0, 0, renderW, renderH, 0, 0, renderW, renderH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+
+    gl.useProgram(particleInfo.program);
+    const p = particleInfo.u;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTexB);
+    gl.uniform1i(p.uScene, 1);
+    gl.uniform2f(p.uOut, renderW, renderH);
+    gl.uniform1f(p.uTime, time);
+    gl.uniform1f(p.uLamp, settings.lamp ? 1 : 0);
+    gl.uniform3f(p.uPos, cam.pos[0], cam.pos[1], cam.pos[2]);
+    gl.uniform3f(p.uFwd, cam.fwd[0], cam.fwd[1], cam.fwd[2]);
+    gl.uniform3f(p.uRight, cam.right[0], cam.right[1], cam.right[2]);
+    gl.uniform3f(p.uUp, cam.up[0], cam.up[1], cam.up[2]);
+    gl.uniform1f(p.uFocal, cam.focal);
+    gl.uniform1f(p.uAspect, renderW / renderH);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.colorMask(true, true, true, false);
+    gl.bindVertexArray(partVao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.BLEND);
+  }
+}
+
+function renderPost() {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(postInfo.program);
+  const u = postInfo.u;
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.uniform1i(u.uScene, 1);
+  gl.uniform2f(u.uOut, canvas.width, canvas.height);
+  gl.uniform1f(u.uTime, time);
+  gl.bindVertexArray(emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function updateHud(dt) {
+  frameCount++;
+  perfTimer += dt;
+  if (perfTimer > 0.5) {
+    fpsAvg = frameCount / perfTimer;
+    frameCount = 0;
+    perfTimer = 0;
+    $("stats").textContent =
+      Math.round(fpsAvg) +
+      " fps   " +
+      QUALITY[settings.quality].name +
+      "   " +
+      renderW +
+      "x" +
+      renderH;
+  }
+}
+
+function drawMap() {
+  const map = $("map");
+  const w = map.width;
+  const h = map.height;
+  const ctx = map.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "rgba(150,210,255,0.55)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let z = 0; z <= 120; z += 2) {
+    const x = w * 0.5 + pathX(z) * 1.1;
+    const y = h - (z / 120) * h;
+    if (z === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  const pz = clamp(cam.pos[2], 0, 120);
+  ctx.fillStyle = "#9fe3ff";
+  ctx.beginPath();
+  ctx.arc(w * 0.5 + pathX(pz) * 1.1, h - (pz / 120) * h, 3.5, 0, 6.283);
+  ctx.fill();
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!lastFrame) lastFrame = now;
+  const dt = Math.min((now - lastFrame) / 1000, 0.05);
+  lastFrame = now;
+  time += dt;
+
+  resize();
+  updateCamera(dt, time);
+  updateParticles(dt);
+  fillRipples();
+  renderScene();
+  renderPost();
+  updateHud(dt);
+  drawMap();
+
+  // adaptive resolution keeps the frame rate usable on weaker GPUs
+  if (fpsAvg < 26 && settings.dynamic > 0.55) {
+    settings.dynamic = Math.max(0.55, settings.dynamic - 0.03);
+  } else if (fpsAvg > 54 && settings.dynamic < 1.0) {
+    settings.dynamic = Math.min(1.0, settings.dynamic + 0.01);
+  }
+}
+
+// =================================================================
+// START UP
+// =================================================================
+function init() {
+  sceneProg = createProgram("vsFull", "fsScene", [
+    "uNoise", "uRes", "uTime", "uPos", "uFwd", "uRight", "uUp",
+    "uFocal", "uLamp", "uSteps", "uVolSteps", "uRipples"
+  ]);
+  sceneInfo = { program: sceneProg.program, u: sceneProg.u };
+
+  postProg = createProgram("vsFull", "fsPost", ["uScene", "uOut", "uTime"]);
+  postInfo = { program: postProg.program, u: postProg.u };
+
+  partProg = createProgram("vsPart", "fsPart", [
+    "uScene", "uOut", "uTime", "uLamp", "uPos", "uFwd", "uRight",
+    "uUp", "uFocal", "uAspect"
+  ]);
+  particleInfo = { program: partProg.program, u: partProg.u };
+
+  createNoiseTexture();
+
+  emptyVao = gl.createVertexArray();
+  partVao = gl.createVertexArray();
+  gl.bindVertexArray(partVao);
+  partBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, partBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, partData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+  gl.bindVertexArray(null);
+
+  setupInput();
+  updateBasis();
+  resize();
+
+  for (let i = 0; i < 120; i++) spawnCrystal();
+  for (let i = 0; i < 6; i++) spawnDrip();
+
+  $("loading").style.opacity = 0;
+  setTimeout(() => {
+    $("loading").style.display = "none";
+  }, 700);
+
+  requestAnimationFrame(frame);
+}
+
+try {
+  init();
+} catch (error) {
+  console.error(error);
+  fail(String(error && error.message ? error.message : error));
+}
+</script>
+</body>
+</html>
