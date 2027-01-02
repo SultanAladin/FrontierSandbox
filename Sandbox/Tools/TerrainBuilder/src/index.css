@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: #0a0b0e;
+  overscroll-behavior: none;
+}
+
+.slider {
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f59e0b var(--pct, 50%), #2a2e37 var(--pct, 50%));
+  cursor: pointer;
+  display: block;
+}
+
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #f59e0b;
+  box-shadow: 0 0 0 3px rgb(0 0 0 / 0.35);
+}
+
+.slider::-moz-range-thumb {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #f59e0b;
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #333843 transparent;
+}
