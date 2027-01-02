@@ -7,6 +7,8 @@ import { DEMOS, TOOLS, type DemoDef } from "../terrain/demos";
 import { clamp, resample } from "../terrain/math";
 import type { BuiltScene, CaveObject, CaveScene, CaveType, LookParams, Quality, Scene, Spline, Vec3, WaterParams } from "../terrain/types";
 import { Camera, FOV_Y } from "./camera";
+import { LiquidRenderer } from "./liquid";
+import { Walker } from "./walker";
 import { createDataTexture, createProgram, createTexture2D, createTexture3D, type Program } from "./glUtils";
 import { BAKE_FS, BAND, MAX_ROCKS_PER_BRICK, MAX_SEGS_PER_BRICK } from "./shaders/bake";
 import { CAVE_FS, MAX_OBJECTS } from "./shaders/cave";
@@ -21,10 +23,10 @@ const CANYON_RES: Record<Quality, Vec3> = {
   high: [320, 144, 320],
   ultra: [416, 176, 416],
 };
-const CAVE_VOXEL: Record<Quality, number> = { draft: 0.42, medium: 0.27, high: 0.22, ultra: 0.18 };
+const CAVE_VOXEL: Record<Quality, number> = { draft: 0.48, medium: 0.32, high: 0.26, ultra: 0.22 };
 
 const BRICK = 32;
-const NOISE_SIZE = 96;
+const NOISE_SIZE = 96; // noise only shapes geometry, it is never used for colour
 const LIGHT_PASSES = 6;
 const MAX_ACCUM = 8;
 
@@ -59,6 +61,8 @@ interface Task {
 
 interface Emitter {
   pos: Vec3;
+  /** width of a falling curtain; 0 for a simple drip */
+  width: number;
   spread: number;
   flow: number;
   velocity: Vec3;
@@ -140,6 +144,14 @@ export class TerrainEngine {
   private objTex: WebGLTexture;
   private water: WaterSim;
   private particles = new Particles();
+  private liquid: LiquidRenderer;
+  private walker: Walker;
+  walking = false;
+  /** virtual stick for touch screens: forward, right */
+  readonly stick = [0, 0];
+  private settle = 0;
+  /** eye adaptation: 1 inside the cave, 0 out in the open */
+  private inside = 1;
   private floatBlend: boolean;
 
   private demo: DemoDef = DEMOS.canyon;
@@ -223,6 +235,8 @@ export class TerrainEngine {
     };
     [this.particleVao, this.particleBuf] = instanced(MAX_PARTICLES * STRIDE * 4, [[4, 0], [4, 4], [1, 8]], STRIDE);
     [this.grassVao, this.grassBuf] = instanced(MAX_GRASS * 20, [[4, 0], [1, 4]], 5);
+    this.liquid = new LiquidRenderer(gl, this.particleBuf);
+    this.walker = new Walker(gl);
     gl.bindVertexArray(this.vao);
 
     this.bindInput();
@@ -322,7 +336,7 @@ export class TerrainEngine {
       const scene = buildScene(input.scene);
       this.uploadCanyon(scene);
       // a small waterfall spilling off the gorge rim
-      const emitters: Emitter[] = input.scene.terrain.enableGorge ? [{ pos: [2, 10.5, 10], spread: 0.4, flow: 2.6, velocity: [0, 0, 1] }] : [];
+      const emitters: Emitter[] = input.scene.terrain.enableGorge ? [{ pos: [2, 10.5, 10], width: 2.4, spread: 0.4, flow: 1.1, velocity: [0, 0, 1.2] }] : [];
       built = { primitives: scene.rocks.length + scene.segments.length, lights: scene.lights, emitters, canyon: scene, input };
       tasks = this.makeBricks(scene, input.scene, res);
     } else {
@@ -384,6 +398,7 @@ export class TerrainEngine {
       ["uSlope", c.slope], ["uStreamW", c.streamWidth], ["uStreamD", c.streamDepth],
     ];
     values.forEach(([n, v]) => gl.uniform1f(p.loc(n), v));
+    gl.uniform3f(p.loc("uMassif"), c.massifBack ?? 0, c.massifFront ?? 0, c.massifHalf ?? 0);
     const line = (type: CaveType, uniform: string, count: string) => {
       const pts = on.filter((o) => o.type === type).slice(0, 16);
       if (pts.length) gl.uniform2fv(p.loc(uniform), pts.flatMap((o) => [o.x, o.z]));
@@ -398,7 +413,13 @@ export class TerrainEngine {
     return {
       primitives: on.length,
       lights: on.filter((o) => o.type === "lantern").slice(0, 24).map((o) => [o.x, o.y, o.z, o.sx]),
-      emitters: on.filter((o) => o.type === "spring").map((o) => ({ pos: [o.x, o.y, o.z], spread: o.sx, flow: o.sy, velocity: [0, 0, 0] })),
+      emitters: on
+        .filter((o) => o.type === "spring")
+        .map((o) => {
+          const a = (o.yaw * Math.PI) / 180;
+          const curtain = o.sz > 1.2;
+          return { pos: [o.x, o.y, o.z] as Vec3, width: curtain ? o.sz : 0, spread: o.sx, flow: o.sy, velocity: (curtain ? [Math.sin(a) * 1.2, 0, Math.cos(a) * 1.2] : [0, 0, 0]) as Vec3 };
+        }),
       canyon: null,
       input,
     };
@@ -630,7 +651,7 @@ export class TerrainEngine {
     const mix = (a: number[], b: number[]) => a.map((v, i) => (v + b[i]) / 2);
     gl.uniform3fv(p.loc("uAlbedo"), mix(pal.b, pal.c));
     gl.uniform3fv(p.loc("uFloorAlbedo"), style === 3 ? mix(pal.top, pal.moss) : pal.top);
-    gl.uniform1i(p.loc("uOpenSides"), style === 0 || style === 2 ? 1 : 0);
+    gl.uniform1i(p.loc("uOpenSides"), 1);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.viewport(0, 0, light.res[0], light.res[1]);
@@ -734,6 +755,13 @@ export class TerrainEngine {
     gl.uniform3fv(p.loc("uColTop"), pal.top);
     gl.uniform3fv(p.loc("uColMoss"), pal.moss);
     gl.uniform3fv(p.loc("uColWater"), pal.water);
+    const input = front.built.input;
+    const cave = input.kind === "cave" ? input.cave.params : null;
+    gl.uniform1f(p.loc("uStrataSize"), cave ? cave.strataSize : input.kind === "canyon" ? input.scene.terrain.strataSize : 2);
+    gl.uniform1f(p.loc("uTilt"), cave ? cave.tilt : 0.3);
+    gl.uniform1f(p.loc("uFlakes"), l.flakes);
+    gl.uniform1f(p.loc("uFlakeSize"), l.flakeSize);
+    gl.uniform1f(p.loc("uCoat"), l.clearcoat);
   }
 
   private cameraUniforms(p: Program, w: number, h: number) {
@@ -758,12 +786,13 @@ export class TerrainEngine {
     this.cameraUniforms(p, w, h);
     gl.uniform2f(p.loc("uJitter"), sample ? halton(sample, 2) - 0.5 : 0, sample ? halton(sample, 3) - 0.5 : 0);
     gl.uniform1i(p.loc("uOrtho"), ortho ? 1 : 0);
+    gl.uniform1i(p.loc("uOutside"), front.demo.style === 1 || front.demo.style === 3 ? 1 : 0);
     gl.uniform1f(p.loc("uSeedT"), this.time);
     gl.uniform1f(p.loc("uDetail"), l.detail);
     gl.uniform1i(p.loc("uShadows"), l.shadows && !ortho ? 1 : 0);
     gl.uniform1f(p.loc("uLanterns"), ortho ? 0 : l.lanterns);
     gl.uniform1f(p.loc("uHeadlamp"), ortho ? 0 : l.headlamp);
-    gl.uniform1f(p.loc("uShafts"), ortho ? 0 : l.shafts);
+    gl.uniform1f(p.loc("uShafts"), ortho ? 0 : l.shafts * (this.isInside() ? 1 : 0.1));
     gl.uniform1i(p.loc("uDebug"), ortho ? 0 : l.debugView);
     gl.uniform1f(p.loc("uVoxel"), front.demo.volSize[0] / front.vol.res[0]);
     const lights = new Float32Array(96);
@@ -825,17 +854,43 @@ export class TerrainEngine {
 
       const n = this.particles.pack();
       if (n > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.particleBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particles.buffer, 0, n * STRIDE);
+        const mode = this.waterParams.renderer;
+        if (mode !== "sprites") {
+          const { forward, right, up } = this.camera.basis();
+          this.liquid.draw({
+            mode,
+            w: t.w,
+            h: t.h,
+            scene: t.scene,
+            compFbo: t.compFbo,
+            count: n,
+            buffer: this.particles.buffer,
+            camPos: this.camera.position,
+            right,
+            up,
+            forward,
+            tanFov: Math.tan(FOV_Y / 2),
+            scale: this.waterParams.dropSize,
+            uniforms: (p) => {
+              this.material(p, false);
+              this.cameraUniforms(p, t.w, t.h);
+            },
+          });
+          gl.bindFramebuffer(gl.FRAMEBUFFER, t.compFbo);
+        }
+        // mist, foam and boulders (and every drop in "classic" mode) are billboards
         const p = this.progs.particle;
         gl.useProgram(p.prog);
         gl.bindVertexArray(this.particleVao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.particleBuf);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particles.buffer, 0, n * STRIDE);
         this.material(p, false);
         this.cameraUniforms(p, t.w, t.h);
+        gl.uniform1i(p.loc("uSkipLiquid"), mode === "sprites" ? 0 : 1);
         this.bindTex(3, gl.TEXTURE_2D, t.scene, p, "uScene");
         gl.depthMask(false);
         gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
         gl.disable(gl.BLEND);
         gl.depthMask(true);
@@ -862,8 +917,9 @@ export class TerrainEngine {
     // the cave looks are exposed for the inside, stop down when seen from above
     const v = this.front!.demo;
     const above = clamp((this.camera.position[1] - (v.volMin[1] + v.volSize[1] - 8)) / 16, 0, 1);
-    gl.uniform1f(p.loc("uExposure"), this.look.exposure * (style === 0 ? 1 : 1 - above * 0.5));
-    gl.uniform1f(p.loc("uBloom"), this.look.bloom * (style === 0 ? 0.6 : 1));
+    const outdoors = style === 1 || style === 3 ? (1 - this.inside) * 0.65 : 0;
+    gl.uniform1f(p.loc("uExposure"), this.look.exposure * (style === 0 ? 1 : 1 - Math.max(above * 0.5, outdoors)));
+    gl.uniform1f(p.loc("uBloom"), this.look.bloom * (style === 0 ? 0.6 : 1) * (style === 1 || style === 3 ? 0.25 + 0.75 * this.inside : 1));
     gl.uniform1i(p.loc("uRaw"), raw ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -1079,6 +1135,10 @@ export class TerrainEngine {
     this.time += dt;
     if (!w.enabled) return;
     front.built.emitters.forEach((e, i) => {
+      if (e.width > 0) {
+        this.emitCarry[i] = this.particles.waterfall(e, dt, this.emitCarry[i] ?? 0);
+        return;
+      }
       this.emitCarry[i] = (this.emitCarry[i] ?? 0) + e.flow * 150 * dt * w.splash;
       const n = Math.floor(this.emitCarry[i]);
       this.emitCarry[i] -= n;
@@ -1103,6 +1163,8 @@ export class TerrainEngine {
     const dt = Math.min(0.05, (now - this.lastTime) / 1000);
     this.lastTime = now;
     this.applyKeys(dt);
+    this.walk(dt);
+    this.adapt(dt);
 
     if (this.gpuIdle()) {
       if (this.job) this.stepBake();
@@ -1164,8 +1226,61 @@ export class TerrainEngine {
     this.interactUntil = performance.now() + 180;
   }
 
+  /** Enter or leave first-person walking. `spawn` is used when the camera is not already in the scene. */
+  setWalking(on: boolean, spawn?: { pos: Vec3; target: Vec3 }) {
+    this.walking = on;
+    this.stick[0] = this.stick[1] = 0;
+    if (!on) return;
+    if (spawn && this.camera.mode === "orbit") this.camera.lookFrom(spawn.pos, spawn.target, "explore");
+    this.camera.mode = "explore";
+    this.camera.pitch = clamp(this.camera.pitch, -0.6, 0.6);
+    // pivot close to the eye so looking around feels first person
+    const { forward } = this.camera.basis();
+    const eye = this.camera.position;
+    this.camera.lookFrom(eye, [eye[0] + forward[0] * 4, eye[1] + forward[1] * 4, eye[2] + forward[2] * 4], "explore");
+    this.settle = 90;
+    this.touchCamera();
+  }
+
+  private walk(dt: number) {
+    if (!this.walking || !this.front || !this.lightReady || this.job) return;
+    const key = (a: string, b: string) => (this.keys.has(a) || this.keys.has(b) ? 1 : 0);
+    const f = clamp(key("w", "arrowup") - key("s", "arrowdown") + this.stick[0], -1, 1);
+    const r = clamp(key("d", "arrowright") - key("a", "arrowleft") + this.stick[1], -1, 1);
+    if (f || r) this.settle = 30;
+    if (this.settle <= 0) return;
+    const speed = (this.keys.has("shift") ? 9 : 4.2) * dt;
+    const sy = Math.sin(this.camera.yaw);
+    const cy = Math.cos(this.camera.yaw);
+    const move: Vec3 = [(-sy * f + cy * r) * speed, 0, (-cy * f - sy * r) * speed];
+    const eye = this.camera.position;
+    const next = this.walker.step(this.front.vol.tex, this.front.demo.volMin, this.front.demo.volSize, eye, move, dt);
+    const d: Vec3 = [next[0] - eye[0], next[1] - eye[1], next[2] - eye[2]];
+    if (Math.hypot(...d) > 0.002) {
+      this.camera.target = [this.camera.target[0] + d[0], this.camera.target[1] + d[1], this.camera.target[2] + d[2]];
+      this.touchCamera();
+      this.settle = Math.max(this.settle, 10);
+    } else if (!f && !r) this.settle--;
+  }
+
+  /** is the eye within the rock hill (or is there no hill at all)? */
+  private isInside(): boolean {
+    const input = this.front?.built.input;
+    if (!input || input.kind !== "cave") return true;
+    const c = input.cave.params;
+    const [x, y, z] = this.camera.position;
+    return !c.massifHalf || (z < c.massifFront! - 2 && z > c.massifBack! + 2 && Math.abs(x) < c.massifHalf - 2 && y < c.massifTop);
+  }
+
+  private adapt(dt: number) {
+    const target = this.isInside() ? 1 : 0;
+    if (Math.abs(target - this.inside) < 0.01) return;
+    this.inside += (target - this.inside) * Math.min(1, dt * 2);
+    this.compDirty = true;
+  }
+
   private applyKeys(dt: number) {
-    if (this.keys.size === 0) return;
+    if (this.walking || this.keys.size === 0) return;
     const speed = (this.keys.has("shift") ? 30 : 10) * dt;
     const f = (this.keys.has("w") ? 1 : 0) - (this.keys.has("s") ? 1 : 0);
     const r = (this.keys.has("d") ? 1 : 0) - (this.keys.has("a") ? 1 : 0);
@@ -1214,7 +1329,7 @@ export class TerrainEngine {
         if (pinch) this.camera.zoom((pinch - d) * 4);
         pinch = d;
         this.camera.pan(dx / 2, dy / 2);
-      } else if (prev.button === 2 || prev.button === 1) {
+      } else if (!this.walking && (prev.button === 2 || prev.button === 1)) {
         this.camera.pan(dx, dy);
       } else {
         this.camera.rotate(dx, dy);
@@ -1238,12 +1353,13 @@ export class TerrainEngine {
       "wheel",
       (e) => {
         e.preventDefault();
+        if (this.walking) return;
         this.camera.zoom(e.deltaY);
         this.touchCamera();
       },
       { passive: false },
     );
-    const moveKeys = ["w", "a", "s", "d", "q", "e", "shift"];
+    const moveKeys = ["w", "a", "s", "d", "q", "e", "shift", "arrowup", "arrowdown", "arrowleft", "arrowright"];
     on<KeyboardEvent>(window, "keydown", (e) => {
       const tag = (e.target as HTMLElement).tagName;
       if (tag === "TEXTAREA" || (tag === "INPUT" && (e.target as HTMLInputElement).type === "text")) return;
@@ -1265,6 +1381,8 @@ export class TerrainEngine {
     if (this.targets) this.deleteTargets(this.targets);
     [this.noiseTex, this.instTex, this.segTex, this.objTex, this.front?.vol.tex, this.spare?.tex, this.light?.tex].forEach((t) => t && gl.deleteTexture(t));
     this.water.dispose();
+    this.liquid.dispose();
+    this.walker.dispose();
     Object.values(this.progs).forEach((p) => gl.deleteProgram(p.prog));
     gl.deleteFramebuffer(this.fbo);
     gl.deleteBuffer(this.particleBuf);

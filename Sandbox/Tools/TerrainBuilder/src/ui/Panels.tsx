@@ -113,9 +113,15 @@ export function LookPanel({ look, setLook, quality, setQuality, renderScale, set
         <Slider label="Moss cover" value={look.moss} min={0} max={1} onChange={(v) => setLook("moss", v)} />
         <Slider label="Surface detail" value={look.detail} min={0} max={1.2} onChange={(v) => setLook("detail", v)} />
       </Section>
+      <Section title="Sand & rock layers">
+        <p className="mb-2 text-[10px] leading-relaxed text-zinc-500">Colour only: soil beds, six layers of mineral flakes (clay, iron oxide, feldspar, quartz, mica, magnetite) and a clear coat. No noise textures.</p>
+        <Slider label="Flake amount" value={look.flakes} min={0} max={1.8} onChange={(v) => setLook("flakes", v)} />
+        <Slider label="Flake size" value={look.flakeSize} min={0.4} max={3} onChange={(v) => setLook("flakeSize", v)} />
+        <Slider label="Clear coat" value={look.clearcoat} min={0} max={1} onChange={(v) => setLook("clearcoat", v)} />
+      </Section>
       <Section title="Section cut">
         <Slider label="Cut height (Y)" value={look.cutY} min={1} max={36} step={0.1} unit=" m" onChange={(v) => setLook("cutY", v)} />
-        <Slider label="Cut depth (Z)" value={look.cutZ} min={-46} max={48} step={0.5} unit=" m" onChange={(v) => setLook("cutZ", v)} />
+        <Slider label="Cut depth (Z)" value={look.cutZ} min={-94} max={60} step={0.5} unit=" m" onChange={(v) => setLook("cutZ", v)} />
       </Section>
       <Section title="Sun & atmosphere">
         <Slider label="Sun azimuth" value={look.sunAzimuth} min={-180} max={180} step={1} unit="°" onChange={(v) => setLook("sunAzimuth", v)} />

@@ -24,6 +24,7 @@ uniform vec2 uPath[16];
 uniform int uPathN;
 uniform vec4 uPools[12]; // x, z, radius, depth
 uniform int uPoolN;
+uniform vec3 uMassif; // back z, front z, half width x (0 = the rock fills the block)
 
 out vec4 outColor;
 
@@ -71,7 +72,7 @@ float sdObject(int type, vec3 p, vec3 s, vec3 w) {
   if (type == 4) {
     float u = clamp(abs(p.y) / s.y, 0.0, 1.0);
     float rad = s.x * (1.0 + s.z * u * u * u);
-    rad *= 1.0 + 0.22 * (nz(vec3(w.x * 0.9, w.y * 0.12, w.z * 0.9)).g - 0.4);
+    rad *= 1.0 + 0.22 * (nz(vec3(w.x * 0.9, w.y * 0.12, w.z * 0.9)).a - 0.5);
     return max((length(p.xz) - rad) * 0.8, abs(p.y) - s.y);
   }
   if (type == 5) {
@@ -109,8 +110,16 @@ void main() {
   // massif
   float d = 1e4;
   if (uMassifTop > 0.0) {
-    float top = uMassifTop + (nA.g - 0.4) * 3.0 + (nB.r - 0.5) * 1.6;
+    float top = uMassifTop + (nA.a - 0.5) * 3.0 + (nB.r - 0.5) * 1.6;
     d = (p.y - top) * 0.85;
+    if (uMassif.z > 0.0) {
+      // a hill with cliff faces all round, so that every gallery can break out into the open
+      float face = (nA.r - 0.5) * 5.0 + (nB.a - 0.5) * 2.0 + max(p.y, 0.0) * 0.22;
+      float side = abs(p.x) - uMassif.z + max(p.y - 6.0, 0.0) * 0.45 + face;
+      d = smax(d, p.z - uMassif.y + face, 2.5);
+      d = smax(d, uMassif.x - p.z + face, 2.5);
+      d = smax(d, side, 3.0);
+    }
   }
 
   for (int i = 0; i < ${MAX_OBJECTS}; i++) {
@@ -127,7 +136,7 @@ void main() {
     q.xz = vec2(cs * q.x - sn * q.z, sn * q.x + cs * q.z);
     float o = sdObject(type, q, b.xyz, sp);
     if (o > 6.0) continue;
-    o += ((nB.r - 0.5) * 1.3 + (nC.a - 0.5) * 0.45 + (nA.g - 0.45) * 1.2) * c.y * uRough;
+    o += ((nB.r - 0.5) * 1.3 + (nC.a - 0.5) * 0.45 + (nA.a - 0.5) * 1.2) * c.y * uRough;
     if (c.w > 0.5) d = smax(d, -o, c.z + 0.05);
     else d = smin(d, o, c.z + 0.05);
   }
@@ -142,13 +151,13 @@ void main() {
     float f2 = fract(h2);
     float lay2 = mix(hash11(floor(h2) + 40.0), hash11(floor(h2) + 41.0), smoothstep(0.7, 1.0, f2)) - 0.5;
     float groove = 1.0 - smoothstep(0.0, 0.16, min(f, 1.0 - f));
-    d += uStrata * (lay * 0.8 + lay2 * 0.36 + groove * 0.2 * nB.g);
+    d += uStrata * (lay * 0.8 + lay2 * 0.36 + groove * 0.1);
     // vertical fluting (dripstone curtains)
     vec4 fl = nz(vec3(sp.x * 0.75, sp.y * 0.09, sp.z * 0.75));
     vec4 fl2 = nz(vec3(sp.x * 1.7, sp.y * 0.16, sp.z * 1.7));
-    d += uFlute * ((fl.r - 0.5) * 1.5 + (fl2.g - 0.45) * 0.45);
+    d += uFlute * ((fl.r - 0.5) * 1.5 + (fl2.a - 0.5) * 0.45);
     // karst pockets and cracks
-    d += uPits * ((0.38 - nz(sp * 0.42).g) * 0.75 + (0.1 - min(nC.b, 0.1)) * 1.6);
+    d += uPits * (0.5 - nz(sp * 0.42).a) * 0.9;
     d += (nC.r - 0.5) * 0.35 * uRough;
   }
 
@@ -166,18 +175,25 @@ void main() {
   float pathW = 0.0;
   for (int i = 0; i < 15; i++) {
     if (i >= uPathN - 1) break;
-    pathW = max(pathW, 1.0 - smoothstep(0.7, 1.7, segDist(xz + (nB.rg - 0.5) * 1.2, uPath[i], uPath[i + 1])));
+    pathW = max(pathW, 1.0 - smoothstep(0.7, 1.7, segDist(xz + (nB.ra - 0.5) * 1.2, uPath[i], uPath[i + 1])));
   }
   if (uStreamN > 1) {
     float sd = 1e4;
     for (int i = 0; i < 15; i++) {
       if (i >= uStreamN - 1) break;
-      sd = min(sd, segDist(xz + (nB.ba - 0.5) * 1.6, uStream[i], uStream[i + 1]));
+      sd = min(sd, segDist(xz + (nB.ar - 0.5) * 1.6, uStream[i], uStream[i + 1]));
     }
     fy -= uStreamD * (1.0 - smoothstep(uStreamW * 0.4, uStreamW * 1.5, sd));
     fy += smoothstep(uStreamW * 1.3, uStreamW * 4.0, sd) * 0.35;
   }
   fy = mix(fy, fy * 0.5 + 0.08, pathW);
+  if (uMassif.z > 0.0) {
+    // rolling dunes outside the hill, flattening towards the edge of the block
+    float outside = smoothstep(0.0, 8.0, max(max(p.z - uMassif.y, uMassif.x - p.z), abs(p.x) - uMassif.z + 2.0));
+    fy += outside * (0.15 + 0.45 * sin(p.x * 0.19 + sin(p.z * 0.11)) * sin(p.z * 0.16 + sin(p.x * 0.13)));
+    vec2 e = min(p.xz - uVolMin.xz, uVolMin.xz + uVolSize.xz - p.xz);
+    fy = mix(0.0, fy, smoothstep(0.0, 5.0, min(e.x, e.y)));
+  }
   // wind / tide ripples in the sand
   float rip = sin((p.z * 1.0 + p.x * 0.28 + (nz(sp * 0.2).r - 0.5) * 5.0) * 8.5);
   fy += rip * 0.022 * uRipples;

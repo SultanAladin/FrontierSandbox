@@ -28,6 +28,8 @@ export interface DemoDef {
   views: ViewPreset[];
   /** height of the plan-view slice used by the tool map */
   mapCut: number;
+  /** where walk mode starts when the camera is outside */
+  spawn: { pos: Vec3; target: Vec3 };
 }
 
 const water: WaterParams = {
@@ -42,6 +44,8 @@ const water: WaterParams = {
   clarity: 1,
   rain: 0,
   splash: 1,
+  renderer: "raymarch",
+  dropSize: 1,
 };
 
 export const DEMOS: Record<DemoId, DemoDef> = {
@@ -56,6 +60,7 @@ export const DEMOS: Record<DemoId, DemoDef> = {
     look: { ...defaultLook, sunIntensity: 1, ambient: 0.65, exposure: 0.85, shafts: 0.12, bloom: 0.2 },
     water,
     mapCut: 100,
+    spawn: { pos: [11, 3, 16], target: [-10, 2, 15] },
     views: [
       { id: "overview", label: "Overview", pos: [62, 52, 68], target: [0, 4, -4], mode: "orbit" },
       { id: "gorge", label: "River", pos: [11, 3, 16], target: [-10, 2, 15], mode: "explore" },
@@ -71,16 +76,21 @@ export const DEMOS: Record<DemoId, DemoDef> = {
     blurb: "Skylit sandstone hall",
     toolsName: "Cavern tools",
     style: 1,
-    volMin: [-32, -4, -40],
-    volSize: [64, 32, 72],
-    look: { ...defaultLook, palette: "golden", sunAzimuth: -125, sunElevation: 64, sunIntensity: 1.9, ambient: 2.5, exposure: 1.6, fog: 0.2, shafts: 1.1, bloom: 0.7, headlamp: 0.1, lanterns: 1.3, moss: 0 },
+    volMin: [-32, -4, -96],
+    volSize: [64, 32, 152],
+    look: { ...defaultLook, palette: "golden", sunAzimuth: -125, sunElevation: 64, sunIntensity: 1.7, ambient: 2.2, exposure: 1.25, fog: 0.2, shafts: 1.1, bloom: 0.7, headlamp: 0.1, lanterns: 1.3, moss: 0 },
     water: { ...water, mode: "still", level: -0.36, waveHeight: 0, flow: 0, rain: 0, ripple: 0.4 },
     mapCut: 3,
+    spawn: { pos: [1, 2, 18], target: [-2, 3, -4] },
     views: [
       { id: "hero", label: "Great hall", pos: [1, 3.6, 21], target: [-2, 7.6, -4], mode: "explore" },
       { id: "sky", label: "Skylight", pos: [6, 2.5, 13], target: [-7, 11, -1], mode: "explore" },
       { id: "pool", label: "Pool", pos: [5, 3.2, 12], target: [-7, 0, 3], mode: "explore" },
-      { id: "plan", label: "Section", pos: [20, 66, 38], target: [0, 0, -6], mode: "orbit", cutY: 6 },
+      { id: "falls", label: "Waterfall", pos: [1, 4, 9], target: [15, 4, -1], mode: "explore" },
+      { id: "gallery", label: "Long gallery", pos: [-3, 2.4, -30], target: [-9, 3, -44], mode: "explore" },
+      { id: "exit", label: "North exit", pos: [5, 2.4, -55], target: [9, 2.6, -70], mode: "explore" },
+      { id: "outside", label: "Outside", pos: [7, 4, 54], target: [-2, 5, 34], mode: "explore" },
+      { id: "plan", label: "Section", pos: [52, 92, 46], target: [0, 0, -20], mode: "orbit", cutY: 6 },
     ],
   },
   arches: {
@@ -94,6 +104,7 @@ export const DEMOS: Record<DemoId, DemoDef> = {
     look: { ...defaultLook, palette: "slate", sunAzimuth: 148, sunElevation: 46, sunIntensity: 1.5, ambient: 1.25, exposure: 1.15, fog: 0.8, shafts: 0.3, bloom: 0.8, headlamp: 0, moss: 0.35 },
     water: { ...water, mode: "sea", level: -0.08, waveHeight: 0.4, wavePeriod: 3.6, flow: 0, ripple: 0.45 },
     mapCut: 4,
+    spawn: { pos: [0.5, 3, 20], target: [-1.5, 4, -4] },
     views: [
       { id: "hero", label: "Through the arches", pos: [0.5, 3, 25], target: [-1.5, 7, -4], mode: "explore" },
       { id: "shore", label: "Tide pools", pos: [4, 1.6, 7], target: [-3, 3.5, -12], mode: "explore" },
@@ -107,16 +118,19 @@ export const DEMOS: Record<DemoId, DemoDef> = {
     blurb: "Roof windows, bridges, stream",
     toolsName: "Karst tools",
     style: 3,
-    volMin: [-32, -4, -48],
-    volSize: [64, 36, 80],
-    look: { ...defaultLook, palette: "karst", sunAzimuth: 28, sunElevation: 60, sunIntensity: 2, ambient: 2, exposure: 1.45, fog: 0.2, shafts: 0.5, bloom: 0.6, headlamp: 0, moss: 0.65 },
+    volMin: [-32, -4, -96],
+    volSize: [64, 36, 152],
+    look: { ...defaultLook, palette: "karst", sunAzimuth: 28, sunElevation: 60, sunIntensity: 1.6, ambient: 1.9, exposure: 1.2, fog: 0.2, shafts: 0.5, bloom: 0.6, headlamp: 0, moss: 0.65 },
     water: { ...water, mode: "river", level: -0.3, waveHeight: 0, flow: 0.35, ripple: 0.7 },
     mapCut: 4,
+    spawn: { pos: [4, 3, 24], target: [-1.5, 4, -6] },
     views: [
       { id: "hero", label: "The eyes", pos: [4, 4.5, 26], target: [-1.5, 10.5, -6], mode: "explore" },
       { id: "stream", label: "Stream", pos: [5, 2.6, 9], target: [-2, 2, -12], mode: "explore" },
       { id: "back", label: "Looking back", pos: [3, 5, -30], target: [-1, 9, 0], mode: "explore" },
-      { id: "over", label: "Overview", pos: [46, 58, 36], target: [0, 4, -8], mode: "orbit" },
+      { id: "exit", label: "North exit", pos: [6, 3, -58], target: [5, 3, -74], mode: "explore" },
+      { id: "outside", label: "Outside", pos: [9, 5, 55], target: [1, 5, 34], mode: "explore" },
+      { id: "over", label: "Overview", pos: [70, 75, 50], target: [0, 4, -20], mode: "orbit" },
     ],
   },
 };
@@ -149,7 +163,7 @@ export const TOOLS: Record<CaveType, ToolInfo> = {
   stream: { label: "Stream point", color: "#0ea5e9", help: "Control point of the stream bed, connected in list order.", sizes: [null, null, null], defaults: d(1, 1, 1, 0, 0) },
   path: { label: "Path point", color: "#fbbf24", help: "Control point of the trodden footpath, connected in list order.", sizes: [null, null, null], defaults: d(1, 1, 1, 0, 0) },
   lantern: { label: "Lantern", color: "#fb7185", help: "Warm light source.", sizes: ["Reach", null, null], defaults: d(9, 1, 1, 0, 0) },
-  spring: { label: "Spring / drip", color: "#67e8f9", help: "Emits falling water that splashes and feeds the simulation.", sizes: ["Spread", "Flow", null], defaults: d(0.3, 0.6, 1, 0, 0) },
+  spring: { label: "Spring / drip", color: "#67e8f9", help: "Emits falling water that splashes and feeds the simulation.", sizes: ["Spread", "Flow", "Curtain width"], defaults: d(0.3, 0.6, 1, 0, 0) },
 };
 
 export const TOOLSETS: Record<DemoId, CaveType[]> = {
@@ -166,6 +180,16 @@ export function makeObject(type: CaveType, x: number, y: number, z: number, over
 }
 
 const o = makeObject;
+
+/** A winding tunnel: one arch-shaped passage per leg, overlapping at the bends. */
+function gallery(name: string, points: [number, number][], half: number, height: number): CaveObject[] {
+  return points.slice(1).map(([x, z], i) => {
+    const [px, pz] = points[i];
+    const dx = x - px;
+    const dz = z - pz;
+    return o("passage", (px + x) / 2, 0, (pz + z) / 2, { name: `${name} ${i + 1}`, yaw: (Math.atan2(dx, dz) * 180) / Math.PI, sx: half, sy: height, sz: Math.hypot(dx, dz) / 2 + 1.6, rough: 0.5, blend: 1 });
+  });
+}
 
 const baseParams: CaveParams = {
   seed: 5,
@@ -187,7 +211,7 @@ const baseParams: CaveParams = {
 export function defaultCave(id: DemoId): CaveScene {
   if (id === "cavern") {
     return {
-      params: { ...baseParams, seed: 11, massifTop: 20, rough: 0.9, strata: 0.18, strataSize: 2.4, tilt: 0.6, flute: 1, pits: 0.2, floorNoise: 0.35 },
+      params: { ...baseParams, seed: 11, massifTop: 20, massifBack: -68, massifFront: 36, massifHalf: 28, rough: 0.9, strata: 0.34, strataSize: 2.4, tilt: 0.6, flute: 0.8, pits: 0.15, floorNoise: 0.35 },
       objects: [
         o("chamber", 0, 4, 2, { name: "Great hall", sx: 20, sy: 13, sz: 23 }),
         o("chamber", -12, 3, -7, { name: "West bay", sx: 10, sy: 9, sz: 10 }),
@@ -209,6 +233,19 @@ export function defaultCave(id: DemoId): CaveScene {
         o("boulder", 12.5, 0.2, 7, { sx: 0.7, sy: 0.5, sz: 0.6, yaw: 60 }),
         o("pool", -6, 0, 5, { name: "Skylight pool", sx: 7, sy: 1.1 }),
         o("spring", -7, 15, 1, { name: "Skylight drip", sx: 1.2, sy: 0.25 }),
+        // long galleries that break out of the hill at both ends
+        ...gallery("South entrance", [[2, 18], [-3, 30], [-1, 44]], 3.6, 7),
+        ...gallery("North gallery", [[-1, -25], [-8, -40]], 3.4, 6.4),
+        o("chamber", -8, 4, -45, { name: "Deep chamber", sx: 10, sy: 8.5, sz: 9, rough: 0.8 }),
+        o("shaft", -8, 17, -45, { name: "Deep skylight", sx: 2.4, sy: 9, sz: 2.4 }),
+        ...gallery("Exit gallery", [[-6, -48], [6, -58], [9, -68], [10, -80]], 3.2, 5.8),
+        o("ledge", 18.5, 7, 0, { name: "Fall lip", sx: 5, sy: 1.2, sz: 3.4 }),
+        o("pool", 11.5, 0, 0, { name: "Plunge pool", sx: 5.5, sy: 0.9 }),
+        o("spring", 13.4, 8.4, 0, { name: "Great fall", sx: 0.3, sy: 1.1, sz: 2.4, yaw: -90 }),
+        o("lantern", -5, 3.5, -34, { sx: 5.5 }),
+        o("lantern", -13, 3, -48, { sx: 7 }),
+        o("lantern", 4, 3.5, -56, { sx: 5.5 }),
+        o("lantern", -2, 3.5, 27, { sx: 5 }),
         o("lantern", -19.5, 3.6, -20, { sx: 11 }),
         o("lantern", 19.5, 5, -20, { sx: 11 }),
         o("lantern", -1, 3.4, -29, { sx: 8 }),
@@ -242,12 +279,14 @@ export function defaultCave(id: DemoId): CaveScene {
     };
   }
   return {
-    params: { ...baseParams, seed: 42, massifTop: 22, rough: 1.15, strata: 0.55, strataSize: 2.6, tilt: 0.35, flute: 0.3, pits: 0.9, floorNoise: 0.9, ripples: 0, streamWidth: 2.2, streamDepth: 1, grass: 1 },
+    params: { ...baseParams, seed: 42, massifTop: 22, massifBack: -68, massifFront: 36, massifHalf: 28, rough: 1.15, strata: 0.55, strataSize: 2.6, tilt: 0.35, flute: 0.3, pits: 0.9, floorNoise: 0.9, ripples: 0, streamWidth: 2.2, streamDepth: 1, grass: 1 },
     objects: [
       o("chamber", 0, 5, 10, { name: "Front hall", sx: 18, sy: 13.5, sz: 18 }),
       o("chamber", -2, 6, -10, { name: "Middle hall", sx: 19, sy: 14, sz: 14 }),
       o("chamber", 1, 5, -27, { name: "Rear hall", sx: 13, sy: 11, sz: 12 }),
-      o("passage", 2, -2, -40, { name: "Valley exit", sx: 8, sy: 13, sz: 14, rough: 1.2 }),
+      o("passage", 2, -2, -40, { name: "Valley exit", sx: 7, sy: 12, sz: 12, rough: 1.2 }),
+      ...gallery("Far gallery", [[2, -48], [9, -61], [5, -71], [3, -82]], 4.2, 8),
+      ...gallery("South entrance", [[0, 22], [-3, 32], [-2, 45]], 4.5, 9),
       o("passage", -19, 0, -6, { name: "Side cave", yaw: 72, sx: 4, sy: 8, sz: 8 }),
       o("shaft", 1, 20, 11, { name: "First eye", sx: 10, sy: 10, sz: 6 }),
       o("shaft", -3, 20, -9, { name: "Second eye", sx: 7.5, sy: 10, sz: 5 }),
@@ -256,7 +295,7 @@ export function defaultCave(id: DemoId): CaveScene {
       o("boulder", 10, 0.6, 14, { sx: 2, sy: 1.3, sz: 1.6, yaw: 35 }),
       o("boulder", 8.5, 0.3, 17, { sx: 0.9, sy: 0.7, sz: 0.8, yaw: 70 }),
       o("boulder", -10, 0.4, -14, { sx: 1.6, sy: 1.1, sz: 1.3, yaw: 12 }),
-      ...[[-5, 31], [1, 19], [-5, 7], [0, -5], [-4, -19], [2, -33], [2, -48]].map(([x, z], i) => o("stream", x, 0, z, { name: `Stream ${i + 1}` })),
+      ...[[-3, 55], [-5, 31], [1, 19], [-5, 7], [0, -5], [-4, -19], [2, -33], [2, -48], [9, -62], [4, -76], [3, -95]].map(([x, z], i) => o("stream", x, 0, z, { name: `Stream ${i + 1}` })),
       ...[[9, 31], [7, 15], [4, 2], [7, -10], [3, -23], [5, -34], [3, -47]].map(([x, z], i) => o("path", x, 0, z, { name: `Path ${i + 1}` })),
       o("spring", -8, 15.5, -17, { name: "Bridge drip", sx: 0.5, sy: 0.5 }),
     ],

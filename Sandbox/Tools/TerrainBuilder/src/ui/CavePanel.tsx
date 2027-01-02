@@ -236,7 +236,7 @@ export function CaveShapePanel({ cave, setCave }: { cave: CaveScene; setCave: Se
   return (
     <Section title="Rock & floor shaping">
       {SHAPE.map(([k, label, min, max, step]) => (
-        <Slider key={k} label={label} value={cave.params[k]} min={min} max={max} step={step} onChange={(v) => setCave((c) => ({ ...c, params: { ...c.params, [k]: v } }))} />
+        <Slider key={k} label={label} value={cave.params[k] ?? 0} min={min} max={max} step={step} onChange={(v) => setCave((c) => ({ ...c, params: { ...c.params, [k]: v } }))} />
       ))}
     </Section>
   );

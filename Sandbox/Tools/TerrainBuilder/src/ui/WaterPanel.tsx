@@ -8,6 +8,13 @@ interface Props {
   particles: number;
 }
 
+const RENDERERS = {
+  raymarch: "Each pixel raymarches a smooth union of the droplets near it, so they merge into ligaments and sheets.",
+  screen: "Screen-space fluid: droplet depths are smoothed into one surface. Steady cost for large splashes.",
+  mesh: "Real 3D teardrop meshes that stretch as they move. The cheapest 3D option.",
+  sprites: "The original flat billboards, kept for comparison.",
+};
+
 export function WaterPanel({ water, setWater, onReset, particles }: Props) {
   return (
     <>
@@ -38,6 +45,20 @@ export function WaterPanel({ water, setWater, onReset, particles }: Props) {
         <div className="mt-1">
           <Button onClick={onReset}>Reset water</Button>
         </div>
+      </Section>
+      <Section title="Splash & waterfall renderer">
+        <Segmented
+          value={water.renderer}
+          onChange={(renderer) => setWater({ renderer })}
+          options={[
+            { value: "raymarch", label: "Raymarched" },
+            { value: "screen", label: "Fluid" },
+            { value: "mesh", label: "Mesh" },
+            { value: "sprites", label: "Classic" },
+          ]}
+        />
+        <p className="my-2 text-[10px] leading-relaxed text-zinc-500">{RENDERERS[water.renderer]}</p>
+        <Slider label="Droplet size" value={water.dropSize} min={0.5} max={2} onChange={(dropSize) => setWater({ dropSize })} />
       </Section>
       <Section title="Surface & splashes">
         <Slider label="Wind ripples" value={water.ripple} min={0} max={2.5} onChange={(ripple) => setWater({ ripple })} />

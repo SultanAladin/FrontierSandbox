@@ -13,6 +13,7 @@ uniform float uTanFov;
 uniform int uOrtho;
 uniform float uSeedT;
 uniform float uDetail;
+uniform int uOutside;
 uniform int uShadows;
 uniform float uLanterns;
 uniform float uHeadlamp;
@@ -24,26 +25,7 @@ uniform int uLightCount;
 
 out vec4 outColor;
 
-float detailNoise(vec3 p) {
-  vec4 a = nz(p * 0.55);
-  vec4 b = nz(p * 1.6 + 2.0);
-  float crack = 1.0 - smoothstep(0.0, 0.09, a.b);
-  float d = (a.g - 0.45) * 0.14 + (b.r - 0.5) * 0.08 + crack * (uStyle == 0 ? 0.05 : 0.018);
-  if (uStyle == 2) {
-    float h = fract(p.y * 2.6 + (a.r - 0.5) * 3.0 - p.x * 0.1);
-    d += smoothstep(0.24, 0.0, min(h, 1.0 - h)) * 0.11;
-  } else if (uStyle == 1) {
-    d += (nz(vec3(p.x * 2.1, p.y * 0.22, p.z * 2.1)).g - 0.45) * 0.14;
-  }
-  return d;
-}
-
-float map(vec3 p) {
-  vec2 v = vol(p);
-  float d = v.r;
-  if (d < 0.7) d += detailNoise(p) * uDetail * (uStyle == 0 ? 1.0 : 1.0 - v.g);
-  return d;
-}
+float map(vec3 p) { return vol(p).r; }
 
 vec2 boxHit(vec3 ro, vec3 rd) {
   vec3 bmin = uVolMin + 0.15;
@@ -100,14 +82,6 @@ vec3 calcNormal(vec3 p, float t) {
   vec3 n = normalize(
     k.xyy * map(p + k.xyy * e) + k.yyx * map(p + k.yyx * e) +
     k.yxy * map(p + k.yxy * e) + k.xxx * map(p + k.xxx * e));
-  if (uDetail > 0.01 && t < 70.0) {
-    vec3 q = p * 3.4;
-    const float h = 0.08;
-    float b = nz(q).r;
-    vec3 g = vec3(nz(q + vec3(h, 0, 0)).r - b, nz(q + vec3(0, h, 0)).r - b, nz(q + vec3(0, 0, h)).r - b) / h;
-    float soft = uStyle == 0 ? 1.0 : 1.0 - vol(p).g * 0.65;
-    n = normalize(n - (g - n * dot(g, n)) * 0.16 * uDetail * soft * (1.0 - t / 70.0));
-  }
   return n;
 }
 
@@ -117,22 +91,29 @@ vec3 shade(vec3 p, vec3 rd, float t, out vec3 nOut) {
   vec2 v = vol(p);
   vec4 gi = lightAt(p + n * 0.8);
   float open = clamp(dot(gi.rgb, vec3(0.5, 0.9, 0.7)), 0.0, 1.0);
-  float wet;
   float sand = uStyle == 0 ? 0.0 : smoothstep(0.35, 0.75, v.g) * smoothstep(0.25, 0.7, n.y);
   float pathW = uStyle == 3 ? textureLod(uVol, (p - uVolMin) / uVolSize, 0.0).b : 0.0;
-  vec3 alb = surfaceAlbedo(p, n, sand, pathW, open, wet);
-
+  float fw = t * 2.0 * uTanFov / uRes.y / max(0.4, abs(dot(n, rd)));
+  if (uOrtho == 1) fw = uVolSize.x / uRes.x;
+  Surf s = surfaceAt(p, n, sand, pathW, open, fw);
+  s.albedo = mix(surfaceAt(p, n, sand, pathW, open, 10.0).albedo, s.albedo, clamp(uDetail * 1.8, 0.0, 1.0));
+  vec3 alb = s.albedo;
+  float wet = s.wet;
+  vec3 V = -rd;
   float ao = calcAO(p, n);
-  float ndl = max(dot(n, uSunDir), 0.0);
+  float ndl = max(dot(s.n, uSunDir), 0.0);
   float sh = 0.0;
   // a section cut must not let the sun into what used to be covered
   bool cut = uCutY < uVolMin.y + uVolSize.y - 0.5;
   if (ndl > 0.0) sh = uShadows == 1 && !cut ? softShadow(p + n * 0.22, uSunDir, 70.0, 12.0, 90) : gi.a;
   vec3 sunCol = sunColor();
   if (cut && uStyle != 0) sunCol *= 0.6;
-  vec3 lin = sunCol * ndl * sh * 2.1 * uSunInt;
+  vec3 lin = sunCol * ndl * sh * 2.1 * uSunInt * (uStyle == 0 ? 1.0 : mix(1.0, 0.65, smoothstep(0.45, 0.95, open)));
 
-  lin += gi.rgb * uAmbient * 2.3 * (0.3 + 0.7 * ao);
+  // sky-lit places need less fill than the deep cave
+  float amb = uAmbient * (uStyle == 0 ? 1.0 : mix(1.0, 0.3, smoothstep(0.45, 0.95, open)));
+  lin += gi.rgb * amb * 2.3 * (0.3 + 0.7 * ao);
+  vec3 spec = vec3(0.0);
   lin += vec3(0.022, 0.019, 0.02) * uAmbient * ao * (uStyle == 1 ? vec3(1.6, 1.0, 0.7) : vec3(1.0));
 
   if (uLanterns > 0.01) {
@@ -145,19 +126,26 @@ vec3 shade(vec3 p, vec3 rd, float t, out vec3 nOut) {
       if (dist > reach) continue;
       vec3 ld = lv / dist;
       float fall = pow(1.0 - dist / reach, 2.0) / (1.0 + dist * dist * 0.035);
-      float nl = max(dot(n, ld), 0.0);
+      float nl = max(dot(s.n, ld), 0.0);
       if (nl * fall < 0.002) continue;
-      float s = softShadow(p + n * 0.25, ld, dist - 0.4, 7.0, 24);
-      lin += vec3(1.0, 0.5, 0.17) * nl * s * fall * 5.5 * uLanterns * (0.4 + 0.6 * ao);
+      float sv = softShadow(p + n * 0.25, ld, dist - 0.4, 7.0, 24);
+      lin += vec3(1.0, 0.5, 0.17) * nl * sv * fall * 5.5 * uLanterns * (0.4 + 0.6 * ao);
+      spec += vec3(1.0, 0.5, 0.17) * gloss(s, ld, V) * sv * fall * 2.5 * uLanterns;
     }
   }
   float hd = length(p - uCamPos);
-  lin += vec3(0.85, 0.86, 0.95) * uHeadlamp * (1.0 - open) * max(dot(n, -rd), 0.0) * 2.4 / (1.0 + hd * hd * 0.02) * ao;
+  vec3 lamp = vec3(0.85, 0.86, 0.95) * uHeadlamp * (1.0 - open) * 2.4 / (1.0 + hd * hd * 0.02);
+  lin += lamp * max(dot(s.n, V), 0.0) * ao;
+  spec += lamp * gloss(s, V, V) * ao * 1.5;
 
-  vec3 col = alb * lin;
-  vec3 r = reflect(rd, n);
-  float spec = pow(max(dot(r, uSunDir), 0.0), 40.0);
-  col += sunCol * spec * sh * (0.03 + wet * 0.35) * uSunInt;
+  spec += sunCol * gloss(s, uSunDir, V) * sh * 2.4 * uSunInt;
+  // the clear coat also mirrors the ambient light at grazing angles
+  float fc = 0.04 + 0.96 * pow(1.0 - max(dot(s.n, V), 0.0), 5.0);
+  vec3 envC = gi.rgb * amb * 1.6 + vec3(0.015);
+  spec += envC * (fc * s.coat * 0.7 + s.spec * 0.5) * ao;
+
+  vec3 col = alb * lin * (1.0 - fc * s.coat * 0.5) + spec;
+  vec3 r = reflect(rd, s.n);
 
   // wet rock and the mirror-like film on a beach
   if (wet > 0.05) {
@@ -171,7 +159,7 @@ vec3 shade(vec3 p, vec3 rd, float t, out vec3 nOut) {
       if (h < 0.06) { refl = mix(uColA, uColB, 0.6) * (lightAt(q - r * 0.6).rgb * 2.0 * uAmbient + 0.03); break; }
       rt += max(h, 0.22);
     }
-    col = mix(col, refl, clamp(fres * wet * (sand > 0.5 ? 1.5 : 0.8), 0.0, 0.8));
+    col = mix(col, refl, clamp(fres * wet * (sand > 0.5 ? 1.2 : 0.6), 0.0, 0.7));
   }
   return col;
 }
@@ -207,7 +195,7 @@ vec3 shafts(vec3 ro, vec3 rd, float tmax, float jitter) {
     if (!insideCut(p)) continue;
     float v = lightAt(p).a;
     v *= v;
-    float dust = 0.45 + 1.1 * nz(p * 0.35 + vec3(0.0, uSeedT * 0.02, 0.0)).r;
+    float dust = 0.95 + 0.35 * sin(p.x * 0.7 + p.y * 0.4 + uSeedT * 0.2) * sin(p.z * 0.6 - p.y * 0.5);
     acc += v * dust * stp;
   }
   float g = 0.45;
@@ -216,14 +204,22 @@ vec3 shafts(vec3 ro, vec3 rd, float tmax, float jitter) {
 }
 
 vec3 capColor(vec3 p) {
-  float y = p.y + (nz(p * 0.09).r - 0.5) * 3.0;
-  float s = nz(vec3(1.3, y * 0.33, 4.7)).r;
-  vec3 col = mix(uColA, uColC, smoothstep(0.4, 0.65, s)) * 0.5;
-  col *= 0.75 + 0.5 * nz(p * 1.5).g;
+  vec3 col = surfaceAt(p, vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 10.0).albedo * 0.55;
   float hatch = step(0.86, fract((p.x + p.y + p.z) * 0.7));
   col *= 1.0 - hatch * 0.35;
   float edge = 1.0 - smoothstep(0.0, 0.35, -vol(p).r);
   return mix(col, vec3(0.95, 0.72, 0.38), edge * 0.75);
+}
+
+/** open country beyond the edge of the SDF block */
+vec3 outerGround(vec3 p, vec3 rd, float t) {
+  vec3 n = vec3(0.0, 1.0, 0.0);
+  Surf s = surfaceAt(p, n, 1.0, 0.0, 1.0, t * 2.0 * uTanFov / uRes.y / max(0.15, -rd.y));
+  vec4 gi = lightAt(clamp(vec3(p.x, 2.0, p.z), uVolMin + 1.0, uVolMin + uVolSize - 1.0));
+  vec3 lin = sunColor() * max(uSunDir.y, 0.0) * 1.4 * uSunInt + vec3(0.5, 0.62, 0.85) * uAmbient * 0.22;
+  vec3 col = s.albedo * lin + sunColor() * gloss(s, uSunDir, -rd) * uSunInt;
+  float f = 1.0 - exp(-max(t - 30.0, 0.0) * (0.004 + uFog * 0.006));
+  return mix(col, skyColor(normalize(vec3(rd.x, 0.02, rd.z))), f);
 }
 
 void main() {
@@ -263,14 +259,23 @@ void main() {
       }
     }
   }
+  if (uOutside == 1 && uOrtho == 0 && rd.y < -0.001 && uCutY >= uVolMin.y + uVolSize.y - 0.5) {
+    float tg = -ro.y / rd.y;
+    vec3 g = ro + rd * tg;
+    bool beyond = any(lessThan(g.xz, uVolMin.xz + 0.2)) || any(greaterThan(g.xz, uVolMin.xz + uVolSize.xz - 0.2));
+    if (tg > 0.0 && tg < 400.0 && beyond && (t < 0.0 || tg < t)) {
+      t = tg;
+      col = outerGround(g, rd, tg);
+    }
+  }
   if (t < 0.0) {
     col = skyColor(rd);
     // open sea beyond the block
     if (uStyle == 2 && uWater == 1 && rd.y < -0.002) {
       float tw = (uWaterLevel - ro.y) / rd.y;
       vec3 w = ro + rd * tw;
-      vec3 q = w * 0.35;
-      vec3 n = normalize(vec3((nz(q).r - 0.5) * 0.2, 1.0, (nz(q + 3.0).r - 0.5) * 0.2));
+      vec3 n = normalize(vec3(0.06 * sin(w.x * 0.9 + w.z * 0.4 + uSeedT) + 0.03 * sin(w.x * 2.3 - uSeedT * 1.7), 1.0,
+                              0.06 * sin(w.z * 1.1 - w.x * 0.3 + uSeedT * 1.3) + 0.03 * sin(w.z * 2.7 + uSeedT * 2.0)));
       float fres = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
       col = mix(uColWater * 0.6, skyColor(reflect(rd, n)), fres);
       col = mix(col, vec3(0.78, 0.84, 0.88), 1.0 - exp(-tw * 0.012));

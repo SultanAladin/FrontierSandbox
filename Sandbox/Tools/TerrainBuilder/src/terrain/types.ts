@@ -76,6 +76,10 @@ export interface LookParams {
   detail: number;
   moss: number;
   shadows: boolean;
+  /** mineral flake layers: amount, size, and the clear coat over them */
+  flakes: number;
+  flakeSize: number;
+  clearcoat: number;
   /** light-shaft strength */
   shafts: number;
   bloom: number;
@@ -183,6 +187,10 @@ export interface CaveParams {
   streamWidth: number;
   streamDepth: number;
   grass: number;
+  /** extent of the rock hill; unset or 0 half width = rock fills the whole block */
+  massifBack?: number;
+  massifFront?: number;
+  massifHalf?: number;
 }
 
 export interface CaveScene {
@@ -203,4 +211,7 @@ export interface WaterParams {
   clarity: number;
   rain: number;
   splash: number;
+  /** how liquid particles are drawn */
+  renderer: "raymarch" | "screen" | "mesh" | "sprites";
+  dropSize: number;
 }

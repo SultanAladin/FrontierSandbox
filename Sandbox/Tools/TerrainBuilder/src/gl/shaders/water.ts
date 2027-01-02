@@ -232,12 +232,19 @@ in vec3 vNormal;
 in vec4 vData;
 out vec4 outColor;
 
+// capillary ripples: a handful of small travelling waves in different directions
 vec2 slope(vec2 p) {
-  float e = 0.18;
-  float h0 = nz(vec3(p, uTime * 0.11)).r;
-  float k0 = nz(vec3(p * 2.6 + 3.0, uTime * 0.23)).a;
-  return vec2(nz(vec3(p + vec2(e, 0), uTime * 0.11)).r - h0, nz(vec3(p + vec2(0, e), uTime * 0.11)).r - h0) * 1.0
-       + vec2(nz(vec3(p * 2.6 + 3.0 + vec2(e, 0), uTime * 0.23)).a - k0, nz(vec3(p * 2.6 + 3.0 + vec2(0, e), uTime * 0.23)).a - k0) * 0.45;
+  vec2 g = vec2(0.0);
+  float k = 3.1, a = 0.034, ang = 0.6;
+  for (int i = 0; i < 6; i++) {
+    vec2 d = vec2(cos(ang), sin(ang));
+    float ph = dot(d, p) * k + uTime * sqrt(k) * 2.2 + 1.7 * sin(dot(d.yx, p) * k * 0.37 + float(i));
+    g += d * cos(ph) * a;
+    ang += 2.399;
+    k *= 1.37;
+    a *= 0.84;
+  }
+  return g;
 }
 
 void main() {
@@ -273,9 +280,9 @@ void main() {
 
   // caustics dancing on the bed
   vec3 bed = uCamPos + rd * refr.a;
-  vec3 cq = vec3(bed.xz * 0.8 + n.xz * 0.6, uTime * 0.16);
-  float ca = 1.0 - smoothstep(0.0, 0.16, nz(cq).b);
-  float cb = 1.0 - smoothstep(0.0, 0.16, nz(cq.yxz * 1.31 + 2.0).b);
+  vec2 cq = bed.xz * 2.4 + n.xz * 1.5;
+  float ca = pow(max(0.0, 1.0 - abs(sin(cq.x + sin(cq.y * 1.3 + uTime) + uTime * 0.7) + sin(cq.y * 1.1 + sin(cq.x * 0.9 - uTime * 0.8)))), 6.0);
+  float cb = pow(max(0.0, 1.0 - abs(sin((cq.x + cq.y) * 0.8 - uTime * 0.9 + sin(cq.x * 1.7)) + sin((cq.x - cq.y) * 0.9 + uTime * 0.6))), 6.0);
   vec3 under = refr.rgb * (1.0 + (ca + cb) * 0.6 * sunVis * exp(-depth * 1.8) * smoothstep(0.01, 0.15, depth));
 
   vec3 absorb = exp(-thick * vec3(0.75, 0.3, 0.27) / max(uClarity, 0.1));
@@ -295,8 +302,7 @@ void main() {
       vec2 e = vec2(0.3, 0.0);
       vec3 qn = normalize(vec3(vol(q + e.xyy).r - vol(q - e.xyy).r, vol(q + e.yxy).r - vol(q - e.yxy).r, vol(q + e.yyx).r - vol(q - e.yyx).r) + 1e-5);
       vec4 qg = lightAt(q + qn * 0.8);
-      float wet;
-      vec3 alb = surfaceAlbedo(q, qn, uStyle == 0 ? 0.0 : vol(q).g, 0.0, qg.g, wet);
+      vec3 alb = surfaceAt(q, qn, uStyle == 0 ? 0.0 : vol(q).g, 0.0, qg.g, 0.05 + (t + rt) * 0.002).albedo;
       refl = alb * (qg.rgb * uAmbient * 2.3 + sunCol * max(dot(qn, uSunDir), 0.0) * qg.a * 2.1 * uSunInt + 0.02);
       break;
     }
@@ -307,7 +313,9 @@ void main() {
   col += sunCol * pow(max(dot(r, uSunDir), 0.0), 350.0) * sunVis * 5.0 * uSunInt;
 
   // foam: churned water and a lacy shoreline
-  float lace = smoothstep(0.35, 0.75, nz(vec3(vPos.xz * 3.2 - vel * uTime * 0.4, uTime * 0.25)).g + (nz(vPos * 1.3).r - 0.5) * 0.5);
+  vec2 lp = vPos.xz * 7.0 - vel * uTime * 2.0;
+  float lace = 0.5 + 0.28 * sin(lp.x + 2.0 * sin(lp.y * 0.6 + uTime)) + 0.22 * sin(lp.y * 1.4 + 1.8 * sin(lp.x * 0.5 - uTime * 1.3));
+  lace = smoothstep(0.35, 0.8, lace);
   float shore = (1.0 - smoothstep(0.0, 0.06, depth)) * (uStyle == 2 ? 0.5 : 0.18);
   float foam = clamp(vData.y * 1.3 * (0.35 + lace) + shore * lace, 0.0, 0.92);
   col = mix(col, vec3(0.8, 0.86, 0.86) * (gi.rgb * uAmbient * 1.6 + sunCol * sunVis * uSunInt * 0.7 + 0.08), foam);
@@ -329,6 +337,7 @@ layout(location = 1) in vec4 aVel;  // xyz, kind
 layout(location = 2) in float aAlpha;
 uniform sampler3D uLight;
 uniform vec3 uVolMin, uVolSize;
+uniform int uSkipLiquid;
 ${CAMERA}
 out vec2 vUv;
 out float vT;
@@ -362,12 +371,13 @@ void main() {
   vInfo = vec4(float(kind), aAlpha, fract(s * 913.7 + aAlpha * 3.1), streak);
   vGi = textureLod(uLight, (c + vec3(0.0, 0.5, 0.0) - uVolMin) / uVolSize, 0.0);
   gl_Position = project(w);
+  // liquid is drawn by the selected water renderer instead
+  if (uSkipLiquid == 1 && (kind == 0 || kind == 4)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }
 `;
 
 export const PARTICLE_FS = /* glsl */ `${PRECISION}
 uniform sampler2D uScene;
-uniform sampler3D uNoise;
 uniform vec2 uRes;
 uniform vec3 uSunDir;
 uniform float uSunInt, uAmbient;
@@ -391,15 +401,21 @@ void main() {
   vec3 col;
   if (kind == 3) {
     vec3 n = uCamMat * vec3(vUv, -sqrt(max(0.0, 1.0 - r * r)));
-    col = vec3(0.14, 0.11, 0.085) * (0.7 + 0.6 * textureLod(uNoise, vec3(vUv * 0.2, vInfo.z), 0.0).g) * (amb + sun * max(dot(n, uSunDir), 0.0) * 2.0);
+    col = vec3(0.14, 0.11, 0.085) * (0.85 + 0.15 * vUv.y) * (amb + sun * max(dot(n, uSunDir), 0.0) * 2.0);
     a = smoothstep(1.0, 0.85, r);
   } else if (kind == 1) {
-    float nn = textureLod(uNoise, vec3(vUv * 0.16 + vInfo.z * 7.0, vInfo.z), 0.0).r;
-    a = pow(1.0 - r, 1.6) * smoothstep(0.25, 0.7, nn) * vInfo.y;
+    a = pow(1.0 - r, 2.0) * vInfo.y * 0.55;
     col = vec3(0.86, 0.9, 0.92) * (amb * 0.8 + sun * 0.55);
   } else if (kind == 2) {
-    float nn = textureLod(uNoise, vec3(vUv * 0.5 + vInfo.z * 9.0, vInfo.z), 0.0).b;
-    a = (1.0 - smoothstep(0.6, 1.0, r)) * (1.0 - smoothstep(0.02, 0.22, nn)) * vInfo.y;
+    // a little raft of bubbles
+    float bub = 0.0;
+    for (int i = 0; i < 6; i++) {
+      float fi = float(i) * 2.399 + vInfo.z * 6.283;
+      vec2 c = vec2(cos(fi), sin(fi)) * (0.15 + 0.1 * float(i));
+      float d = length(vUv - c) / (0.3 - 0.025 * float(i));
+      bub = max(bub, smoothstep(1.0, 0.75, d) * (0.35 + 0.65 * smoothstep(0.3, 0.9, d)));
+    }
+    a = bub * vInfo.y;
     col = vec3(0.88, 0.92, 0.92) * (amb * 0.8 + sun * 0.7);
   } else {
     // water drop: bright rim, lens-like centre and a sun glint

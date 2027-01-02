@@ -50,6 +50,7 @@ export default function App() {
   const [splineSel, setSplineSel] = useState({ id: "cave-main", point: 0 });
   const [objSel, setObjSel] = useState("");
   const [error, setError] = useState("");
+  const [walking, setWalking] = useState(false);
 
   const demo = DEMOS[demoId];
   const look = looks[demoId];
@@ -97,12 +98,14 @@ export default function App() {
       const preset = DEMOS[demoId].views.find((p) => p.id === id);
       const engine = engineRef.current;
       if (!preset || !engine) return;
+      engine.setWalking(false);
+      setWalking(false);
       engine.camera.lookFrom(preset.pos, preset.target, preset.mode);
       // pull back on portrait screens so the whole scene stays in frame
       const narrow = Math.max(1, 1 / (window.innerWidth / window.innerHeight));
       if (preset.mode === "orbit") engine.camera.dist *= narrow;
       setView(id);
-      setLooks((l) => ({ ...l, [demoId]: { ...l[demoId], cutY: preset.cutY ?? 36, cutZ: 48 } }));
+      setLooks((l) => ({ ...l, [demoId]: { ...l[demoId], cutY: preset.cutY ?? 36, cutZ: 60 } }));
       engine.invalidate();
     },
     [demoId],
@@ -227,6 +230,37 @@ export default function App() {
     else setCave((c) => ({ ...c, params: { ...c.params, seed } }));
   };
 
+  const toggleWalk = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const on = !engine.walking;
+    engine.setWalking(on, DEMOS[demoId].spawn);
+    setWalking(on);
+    if (on) {
+      setTool("camera");
+      setPlacing(null);
+      setView("");
+      // section cuts would leave holes in the cave while walking
+      setLooks((l) => ({ ...l, [demoId]: { ...l[demoId], cutY: 36, cutZ: 60 } }));
+    }
+  }, [demoId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement).tagName;
+      if (e.key.toLowerCase() === "f" && tag !== "SELECT" && tag !== "INPUT" && !e.ctrlKey && !e.metaKey) toggleWalk();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleWalk]);
+
+  const hold = (axis: 0 | 1, value: number) => {
+    const set = (v: number) => {
+      if (engineRef.current) engineRef.current.stick[axis] = v;
+    };
+    return { onPointerDown: () => set(value), onPointerUp: () => set(0), onPointerLeave: () => set(0), onPointerCancel: () => set(0) };
+  };
+
   const percent = Math.round(stats.progress * 100);
   const tabs = demoId === "canyon" ? CANYON_TABS : CAVE_TABS;
   const tools: [Tool, string, string][] = [
@@ -256,6 +290,23 @@ export default function App() {
           <div className="font-mono text-[11px] text-zinc-500">
             {percent}% · {(stats.voxels / 1e6).toFixed(1)}M voxels
           </div>
+        </div>
+      )}
+
+      {walking && (
+        <div className="absolute bottom-28 left-3 z-10 grid touch-none grid-cols-3 gap-1 md:bottom-28">
+          {(
+            [
+              ["▲", 0, 1, "col-start-2"],
+              ["◀", 1, -1, "col-start-1"],
+              ["▼", 0, -1, ""],
+              ["▶", 1, 1, ""],
+            ] as const
+          ).map(([label, axis, value, pos]) => (
+            <button type="button" key={label} aria-label={`Walk ${label}`} {...hold(axis, value)} className={cn("h-11 w-11 rounded-lg bg-black/60 text-sm ring-1 ring-white/15 active:bg-sky-400 active:text-black", pos)}>
+              {label}
+            </button>
+          ))}
         </div>
       )}
 
@@ -305,6 +356,14 @@ export default function App() {
               </div>
             )}
             <div className="flex gap-1 rounded-xl bg-black/65 p-1 ring-1 ring-white/10 backdrop-blur">
+              <button
+                type="button"
+                title="Walk around on foot (F). WASD or arrows, Shift to run, drag to look."
+                onClick={toggleWalk}
+                className={cn("rounded-lg px-3 py-1.5 text-[11px] font-semibold", walking ? "bg-emerald-400 text-black" : "text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-white/10")}
+              >
+                {walking ? "Walking (F)" : "Walk (F)"}
+              </button>
               {tools.map(([id, label, title]) => (
                 <button
                   type="button"
