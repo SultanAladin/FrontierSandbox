@@ -159,7 +159,7 @@ export class Particles {
   /** A falling curtain: coherent strands at the lip that stretch and break into drops. */
   waterfall(f: FallSpec, dt: number, carry: number): number {
     const strands = Math.max(1, Math.round(f.width * 4.5));
-    carry += f.flow * (0.7 + f.width * 0.8) * 420 * this.amount * dt;
+    carry += f.flow * (0.7 + f.width * 0.8) * 130 * this.amount * dt;
     const n = Math.floor(carry);
     const h = Math.hypot(f.velocity[0], f.velocity[2]);
     const px = h > 0.01 ? -f.velocity[2] / h : 1;
@@ -172,7 +172,7 @@ export class Particles {
       const t = Math.random() * dt;
       const vy = f.velocity[1] - 9.81 * t;
       const pulse = 0.82 + 0.18 * Math.sin(this.time * 9 + k * 1.7);
-      this.add(KIND.stream, f.pos[0] + px * u + f.velocity[0] * t, f.pos[1] + f.velocity[1] * t - 4.9 * t * t, f.pos[2] + pz * u + f.velocity[2] * t, f.velocity[0] + rnd(-0.04, 0.04), vy, f.velocity[2] + rnd(-0.04, 0.04), rnd(0.052, 0.072) * pulse, 5, 0.9, 0.0012);
+      this.add(KIND.stream, f.pos[0] + px * u + f.velocity[0] * t, f.pos[1] + f.velocity[1] * t - 4.9 * t * t, f.pos[2] + pz * u + f.velocity[2] * t, f.velocity[0] + rnd(-0.04, 0.04), vy, f.velocity[2] + rnd(-0.04, 0.04), rnd(0.022, 0.04) * pulse, 5, 0.7, 0.004);
     }
     return carry - n;
   }

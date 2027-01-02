@@ -89,10 +89,10 @@ void main() {
 `;
 
 export const DEPTH_FS = /* glsl */ `${PRECISION}
-uniform sampler2D uTerrain, uState, uFlux;
+uniform sampler2D uTerrain, uState, uFlux, uSource;
 uniform float uDt, uTime;
 uniform vec2 uCell, uOrigin;
-uniform int uMode; // 0 still, 1 sea, 2 river
+uniform int uMode; // 0 still, 1 sea, 2 river, 3 eroded channels
 uniform float uLevel, uWaveH, uWaveT, uFlow, uRain;
 uniform vec4 uDrops[${MAX_DROPS}]; // x, z, radius, strength (negative radius = add volume)
 uniform int uDropCount;
@@ -136,6 +136,11 @@ void main() {
       h = mix(h, max(0.0, uLevel + uFlow * 0.6 - b), src * 0.05);
       h = mix(h, max(0.0, uLevel - uFlow * 0.6 - b), sink * 0.05);
     }
+    if (uMode == 3) {
+      // springs at the river heads; water leaves over the edge of the block
+      h += texelFetch(uSource, c, 0).r * uFlow * uDt;
+      if (c.x < 2 || c.y < 2 || c.x > hi.x - 2 || c.y > hi.y - 2) h = mix(h, max(0.0, uLevel - b), 0.06);
+    }
     if (uRain > 0.0 && hash(gl_FragCoord.xy + fract(uTime * 7.13) * 91.0) > 1.0 - uRain * 0.0006) h += 0.025;
     for (int i = 0; i < ${MAX_DROPS}; i++) {
       if (i >= uDropCount) break;
@@ -147,7 +152,7 @@ void main() {
       else h += d.w * exp(-q * q * 2.0);
     }
     // thin films soak away
-    if (h < 0.012) h = max(0.0, h - uDt * 0.006);
+    if (h < 0.012) h = max(0.0, h - uDt * (uMode == 3 ? 0.002 : 0.006));
   } else h = 0.0;
 
   float speed = length(vel);

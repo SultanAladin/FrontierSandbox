@@ -135,7 +135,7 @@ export interface BuiltScene {
   lights: [number, number, number, number][];
 }
 
-export type DemoId = "canyon" | "cavern" | "arches" | "karst";
+export type DemoId = "mountain" | "canyon" | "cavern" | "arches" | "karst";
 
 export type CaveType =
   | "chamber"
@@ -203,7 +203,7 @@ export interface WaterParams {
   animate: boolean;
   level: number;
   /** still: closed basin, sea: swell from the far side, river: head difference drives a current */
-  mode: "still" | "sea" | "river";
+  mode: "still" | "sea" | "river" | "channels";
   waveHeight: number;
   wavePeriod: number;
   flow: number;

@@ -25,6 +25,23 @@ uniform int uWater;
 uniform vec3 uColA, uColB, uColC, uColTop, uColMoss, uColWater;
 uniform float uStrataSize, uTilt;
 uniform float uFlakes, uFlakeSize, uCoat;
+uniform sampler2D uEro;      // flow, sediment m, wear m, standing water m
+uniform int uEroOn, uEroView; // 0 natural, 1 flow, 2 sediment, 3 wear, 4 hardness
+uniform float uHard[16];
+uniform float uLayer, uSnow;
+
+float rockHardness(vec3 p) {
+  float off = 0.07 * p.x - 0.04 * p.z + 0.6 * sin(p.x * 0.13 + 1.7 * sin(p.z * 0.09));
+  float h = (p.y + off) / uLayer;
+  int k = int(floor(h));
+  int a = ((k % 16) + 16) % 16, b = (a + 1) % 16;
+  return mix(uHard[a], uHard[b], smoothstep(0.9, 1.0, h - float(k)));
+}
+
+vec3 ramp(float t) {
+  t = clamp(t, 0.0, 1.0);
+  return t < 0.5 ? mix(vec3(0.02, 0.03, 0.09), vec3(0.04, 0.45, 0.5), t * 2.0) : mix(vec3(0.04, 0.45, 0.5), vec3(1.0, 0.82, 0.2), t * 2.0 - 1.0);
+}
 
 vec2 vol(vec3 p) { return textureLod(uVol, (p - uVolMin) / uVolSize, 0.0).rg; }
 vec4 lightAt(vec3 p) { return textureLod(uLight, (p - uVolMin) / uVolSize, 0.0); }
@@ -168,9 +185,9 @@ Surf surfaceAt(vec3 p, vec3 n, float sand, float pathW, float open, float fw) {
   float blend = smoothstep(0.82, 1.0, h - k);
   vec3 col = mix(bedColor(k), bedColor(k + 1.0), blend);
   // fine laminae inside each bed, plus a dark parting at the bed boundary
-  float lamFade = 1.0 - smoothstep(0.08, 0.35, fw / bedH);
+  float lamFade = 1.0 - smoothstep(0.04, 0.18, fw / bedH);
   float lamP = h * 31.4 + 1.6 * sin(h * 7.3);
-  col *= 1.0 + lamFade * (0.11 * sin(lamP) + 0.06 * sin(h * 83.0));
+  col *= 1.0 + lamFade * (0.09 * sin(lamP) + 0.05 * sin(h * 83.0) * (1.0 - smoothstep(0.015, 0.06, fw / bedH)));
   col *= 1.0 - 0.3 * lamFade * (1.0 - smoothstep(0.0, 0.06, min(h - k, 1.0 - (h - k))));
   s.n = normalize(n + vec3(0.0, cos(lamP) * 0.16 * lamFade * steep, 0.0));
   s.flakeN = s.n;
@@ -224,6 +241,42 @@ Surf surfaceAt(vec3 p, vec3 n, float sand, float pathW, float open, float fw) {
     }
     float wetSand = uWater == 1 ? 1.0 - smoothstep(0.02, 0.28, p.y - uWaterLevel) : 0.0;
     s.wet = mix(s.wet, wetSand, sand);
+  }
+  if (uEroOn == 1) {
+    vec4 e = textureLod(uEro, (p.xz - uVolMin.xz) / uVolSize.xz, 0.0);
+    float hard = rockHardness(p);
+    float flat_ = smoothstep(0.55, 0.9, n.y);
+    float grain = sin(p.x * 3.7 + 2.0 * sin(p.z * 2.9)) * sin(p.z * 4.3 + sin(p.x * 3.1));
+    // resistant beds weather dark and cool, weak beds pale and warm
+    s.albedo *= mix(vec3(1.0), mix(vec3(1.22, 1.08, 0.9), vec3(0.62, 0.66, 0.72), hard), uStyle == 0 ? 1.0 : 0.3);
+    // freshly cut rock
+    float fresh = smoothstep(0.15, 1.4, e.b) * (1.0 - flat_ * 0.5);
+    s.albedo = mix(s.albedo, mix(uColC, uColB, hard) * 1.08, fresh * 0.45);
+    // vegetation on stable, gentle ground that water reaches
+    float green = smoothstep(0.62, 0.92, n.y) * (1.0 - smoothstep(0.1, 0.7, e.b)) * uMoss * 2.6;
+    green *= (1.0 - smoothstep(13.0, 21.0, p.y)) * smoothstep(0.03, 0.3, open);
+    s.albedo = mix(s.albedo, uColMoss * (0.9 + 0.35 * grain + 0.8 * e.r), clamp(green, 0.0, 0.9) * (1.0 - sand));
+    // alluvium: gravel fans, sand bars and valley fill
+    float silt = smoothstep(0.04, 0.5, e.g) * smoothstep(0.5, 0.85, n.y);
+    s.albedo = mix(s.albedo, vec3(0.46, 0.34, 0.19) * (1.0 + 0.16 * grain), silt * 0.82);
+    // drainage channels: dark, damp beds; scoured streaks down the faces
+    float channel = smoothstep(0.34, 0.72, e.r);
+    s.albedo = mix(s.albedo, vec3(0.085, 0.075, 0.062), channel * mix(0.4, 0.72, flat_));
+    s.wet = max(s.wet, channel * 0.45);
+    // mud on lake and river beds
+    float bed = smoothstep(0.02, 0.3, e.a) * flat_;
+    s.albedo = mix(s.albedo, vec3(0.16, 0.13, 0.075), bed * 0.7);
+    if (uSnow > 0.0) {
+      float line = uSnow * 30.0 + 2.2 * sin(p.x * 0.3 + sin(p.z * 0.23) * 2.0) + grain;
+      float snow = smoothstep(line - 1.5, line + 2.5, p.y - channel * 2.0) * smoothstep(0.42, 0.72, n.y);
+      s.albedo = mix(s.albedo, vec3(0.72, 0.77, 0.84), snow);
+      s.spec *= 1.0 - snow;
+    }
+    if (uEroView == 1) s.albedo = ramp(e.r);
+    if (uEroView == 2) s.albedo = ramp(e.g * 0.9);
+    if (uEroView == 3) s.albedo = ramp(e.b * 0.4);
+    if (uEroView == 4) s.albedo = ramp(hard);
+    if (uEroView != 0) { s.spec = vec3(0.0); s.wet = 0.0; }
   }
   s.albedo *= 1.0 - s.wet * 0.38;
   s.rough = mix(s.rough, s.rough * 0.5, s.wet);

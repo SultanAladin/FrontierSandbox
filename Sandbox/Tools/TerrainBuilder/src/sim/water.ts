@@ -16,6 +16,9 @@ export class WaterSim implements WaterWorld {
   private drops: number[] = [];
   time = 0;
   ready = false;
+  readonly source: WebGLTexture;
+  /** standing water found by the erosion pass, used instead of a flat level */
+  private initial: Float32Array | null = null;
 
   /** CPU mirrors: terrain (floor, top) and state (h, u, v, foam) */
   readonly heights = new Float32Array(SIM_N * SIM_N * 4);
@@ -26,6 +29,7 @@ export class WaterSim implements WaterWorld {
   constructor(private gl: WebGL2RenderingContext) {
     const make = () => createTexture2D(gl, SIM_N, SIM_N, gl.RGBA32F, gl.NEAREST);
     this.terrain = make();
+    this.source = make();
     this.state = [make(), make()];
     this.flux = [make(), make()];
     this.fbo = gl.createFramebuffer()!;
@@ -72,7 +76,35 @@ export class WaterSim implements WaterWorld {
     this.target(this.terrain);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.readPixels(0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, this.heights);
+    this.initial = null;
+    this.uploadSource(null);
     this.reset(level);
+  }
+
+  /** Floor, river heads and lakes computed by the erosion worker. */
+  setEroded(volMin: Vec3, volSize: Vec3, floor: Float32Array, top: Float32Array, depth: Float32Array, source: Float32Array, level: number) {
+    const gl = this.gl;
+    this.origin = [volMin[0], volMin[2]];
+    this.cell = [volSize[0] / SIM_N, volSize[2] / SIM_N];
+    for (let i = 0; i < SIM_N * SIM_N; i++) {
+      this.heights[i * 4] = floor[i];
+      this.heights[i * 4 + 1] = top[i];
+    }
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.terrain);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, this.heights);
+    this.initial = depth;
+    this.uploadSource(source);
+    this.reset(level);
+  }
+
+  private uploadSource(src: Float32Array | null) {
+    const gl = this.gl;
+    const data = new Float32Array(SIM_N * SIM_N * 4);
+    if (src) for (let i = 0; i < src.length; i++) data[i * 4] = src[i];
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.source);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, data);
   }
 
   reset(level: number) {
@@ -83,6 +115,14 @@ export class WaterSim implements WaterWorld {
     gl.uniform1f(p.loc("uLevel"), level);
     this.target(this.state[this.cur]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (this.initial) {
+      const data = new Float32Array(SIM_N * SIM_N * 4);
+      for (let i = 0; i < this.initial.length; i++) data[i * 4] = this.heights[i * 4] < 500 ? Math.max(this.initial[i], level - this.heights[i * 4]) : 0;
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, this.state[this.cur]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, data);
+      this.target(this.state[this.cur]);
+    }
     gl.readPixels(0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, this.cells);
     gl.clearColor(0, 0, 0, 0);
     for (const t of this.flux) {
@@ -131,11 +171,12 @@ export class WaterSim implements WaterWorld {
       this.bind(depth, "uTerrain", 0, this.terrain);
       this.bind(depth, "uState", 1, this.state[this.cur]);
       this.bind(depth, "uFlux", 2, this.flux[next]);
+      this.bind(depth, "uSource", 3, this.source);
       gl.uniform1f(depth.loc("uDt"), dt);
       gl.uniform1f(depth.loc("uTime"), this.time);
       gl.uniform2fv(depth.loc("uCell"), this.cell);
       gl.uniform2fv(depth.loc("uOrigin"), this.origin);
-      gl.uniform1i(depth.loc("uMode"), w.mode === "sea" ? 1 : w.mode === "river" ? 2 : 0);
+      gl.uniform1i(depth.loc("uMode"), w.mode === "sea" ? 1 : w.mode === "river" ? 2 : w.mode === "channels" ? 3 : 0);
       gl.uniform1f(depth.loc("uLevel"), w.level);
       gl.uniform1f(depth.loc("uWaveH"), w.waveHeight);
       gl.uniform1f(depth.loc("uWaveT"), w.wavePeriod);
@@ -174,7 +215,7 @@ export class WaterSim implements WaterWorld {
   dispose() {
     const gl = this.gl;
     if (this.fence) gl.deleteSync(this.fence);
-    [this.terrain, ...this.state, ...this.flux].forEach((t) => gl.deleteTexture(t));
+    [this.terrain, this.source, ...this.state, ...this.flux].forEach((t) => gl.deleteTexture(t));
     Object.values(this.progs).forEach((p) => gl.deleteProgram(p.prog));
     gl.deleteFramebuffer(this.fbo);
     gl.deleteBuffer(this.pbo);

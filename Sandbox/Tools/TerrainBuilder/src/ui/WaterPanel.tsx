@@ -31,6 +31,7 @@ export function WaterPanel({ water, setWater, onReset, particles }: Props) {
             { value: "still", label: "Still pools" },
             { value: "sea", label: "Sea swell" },
             { value: "river", label: "River" },
+            { value: "channels", label: "Channels" },
           ]}
         />
         <Slider label="Water level" value={water.level} min={-2} max={6} step={0.05} unit=" m" onChange={(level) => setWater({ level })} />
@@ -40,6 +41,7 @@ export function WaterPanel({ water, setWater, onReset, particles }: Props) {
             <Slider label="Swell period" value={water.wavePeriod} min={1.2} max={8} step={0.1} unit=" s" onChange={(wavePeriod) => setWater({ wavePeriod })} />
           </>
         )}
+        {water.mode === "channels" && <Slider label="Spring inflow at river heads" value={water.flow} min={0} max={2.5} onChange={(flow) => setWater({ flow })} />}
         {water.mode === "river" && <Slider label="Current (head difference)" value={water.flow} min={0} max={1.5} onChange={(flow) => setWater({ flow })} />}
         <Slider label="Rain" value={water.rain} min={0} max={4} step={0.1} onChange={(rain) => setWater({ rain })} />
         <div className="mt-1">

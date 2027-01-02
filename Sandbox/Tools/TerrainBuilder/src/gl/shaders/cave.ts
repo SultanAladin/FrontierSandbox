@@ -46,29 +46,35 @@ float sdEllipsoid(vec3 p, vec3 r) {
 }
 
 float sdObject(int type, vec3 p, vec3 s, vec3 w) {
-  if (type == 0 || type == 6) return sdEllipsoid(p, s);
+  if (type == 0 || type == 6) {
+    // halls are lumpy, not perfect ellipsoids
+    float k = 1.0 + (nz(w * 0.16).r - 0.5) * 0.55 + (nz(w.zxy * 0.38).a - 0.5) * 0.22;
+    return sdEllipsoid(p, s * k);
+  }
   if (type == 1) {
-    // pointed arch profile extruded along local z; p.y = 0 is the threshold
-    float spring = s.y * 0.42;
-    float side;
-    if (p.y < spring) {
-      side = abs(p.x) - s.x * (1.0 + 0.1 * sin(3.14159 * clamp(p.y / spring, 0.0, 1.0)));
-    } else {
-      float u = (p.y - spring) / (s.y - spring);
-      float v = abs(p.x) / s.x;
-      side = (length(vec2(v + 0.35, u * 1.0)) - 1.35) * min(s.x, s.y - spring) * 0.8;
-      side = max(side, p.y - s.y);
-    }
-    side = max(side, -p.y - 3.0);
-    return max(side, abs(p.z) - s.z);
+    // a water-worn tube: elliptical cross-section, rounded ends, radius wandering along its length
+    float rz = min(s.x, s.y * 0.45);
+    float half_ = max(s.z - rz, 0.0);
+    vec3 q = vec3(p.x, p.y - s.y * 0.32, p.z - clamp(p.z, -half_, half_));
+    float k = 1.0 + (nz(w * 0.3).a - 0.5) * 0.6 + (nz(w.yzx * 0.62).r - 0.5) * 0.24;
+    q.x += (nz(vec3(w.y * 0.22, w.z * 0.13, 0.4)).r - 0.5) * s.x * 0.5;
+    return max(sdEllipsoid(q, vec3(s.x, s.y * 0.68, rz) * k), -p.y - 3.0);
   }
   if (type == 2) {
     // vertical elliptical shaft that widens towards the inside
     float flare = 1.0 + 0.35 * clamp(-p.y / s.y, 0.0, 1.0);
+    flare *= 1.0 + (nz(w * 0.22).a - 0.5) * 0.9 + (nz(w * 0.6).r - 0.5) * 0.3;
     float r = (length(p.xz / (s.xz * flare)) - 1.0) * min(s.x, s.z);
     return max(r, abs(p.y) - s.y);
   }
-  if (type == 3) return sdRBox(p, s, min(1.6, min(s.x, s.z) * 0.6));
+  if (type == 3) {
+    // eroded fin of rock: bulging superellipsoid, thinner at the crown, ragged outline
+    float u = clamp(p.y / s.y, -1.0, 1.0);
+    vec3 k = vec3(1.08 - 0.2 * u * u * u, 1.08, 1.05 - 0.22 * u) * (1.0 + (nz(w * 0.14).a - 0.5) * 0.5);
+    vec3 q = abs(p) / (s * k);
+    float l = pow(pow(q.x, 2.6) + pow(q.y, 2.6) + pow(q.z, 2.6), 1.0 / 2.6);
+    return (l - 1.0) * min(s.x, min(s.y, s.z));
+  }
   if (type == 4) {
     float u = clamp(abs(p.y) / s.y, 0.0, 1.0);
     float rad = s.x * (1.0 + s.z * u * u * u);
@@ -76,7 +82,7 @@ float sdObject(int type, vec3 p, vec3 s, vec3 w) {
     return max((length(p.xz) - rad) * 0.8, abs(p.y) - s.y);
   }
   if (type == 5) {
-    float d = sdRBox(p, s, min(s.x, min(s.y, s.z)) * 0.3);
+    float d = sdEllipsoid(p, s * 1.25);
     for (int i = 0; i < 7; i++) {
       float fi = float(i) + s.x * 13.0;
       vec3 n = normalize(vec3(hash11(fi) - 0.5, hash11(fi + 3.1) - 0.5, hash11(fi + 7.7) - 0.5));
@@ -105,7 +111,8 @@ void main() {
   vec4 nA = nz(sp * 0.09);
   vec4 nB = nz(sp * 0.27);
   vec4 nC = nz(sp * 0.74);
-  vec3 wp = p + vec3(nA.r - 0.5, (nA.a - 0.5) * 0.5, nz(sp.zxy * 0.09).r - 0.5) * 2.6 * uRough;
+  vec3 wp = p + vec3(nA.r - 0.5, (nA.a - 0.5) * 0.7, nz(sp.zxy * 0.09).r - 0.5) * 4.4 * uRough
+          + (vec3(nB.r, nz(sp.yzx * 0.27).a, nB.a) - 0.5) * 1.7 * uRough;
 
   // massif
   float d = 1e4;
@@ -113,12 +120,15 @@ void main() {
     float top = uMassifTop + (nA.a - 0.5) * 3.0 + (nB.r - 0.5) * 1.6;
     d = (p.y - top) * 0.85;
     if (uMassif.z > 0.0) {
-      // a hill with cliff faces all round, so that every gallery can break out into the open
-      float face = (nA.r - 0.5) * 5.0 + (nB.a - 0.5) * 2.0 + max(p.y, 0.0) * 0.22;
-      float side = abs(p.x) - uMassif.z + max(p.y - 6.0, 0.0) * 0.45 + face;
-      d = smax(d, p.z - uMassif.y + face, 2.5);
-      d = smax(d, uMassif.x - p.z + face, 2.5);
-      d = smax(d, side, 3.0);
+      // an irregular weathered hill: rounded plan, gullied cliffs, domed crown
+      float cz = (uMassif.x + uMassif.y) * 0.5, hz = (uMassif.y - uMassif.x) * 0.5;
+      vec2 e = vec2(p.x / uMassif.z, (p.z - cz) / hz);
+      float l = pow(pow(abs(e.x), 2.4) + pow(abs(e.y), 3.4), 1.0 / 2.9);
+      float buttress = abs(nz(vec3(sp.x * 0.07, 0.3, sp.z * 0.07)).r - 0.5) * 11.0 - 1.4;
+      float gully = abs(nz(vec3(sp.x * 0.2, sp.y * 0.03, sp.z * 0.2)).a - 0.5) * 4.0;
+      float side = (l - 1.0) * uMassif.z * 0.85 - buttress - gully + max(p.y, 0.0) * 0.36 + (nA.a - 0.5) * 4.0;
+      top -= pow(clamp(l, 0.0, 1.0), 3.0) * 8.0 + abs(nz(vec3(sp.x * 0.13, 0.7, sp.z * 0.13)).r - 0.5) * 7.0;
+      d = smax((p.y - top) * 0.75, side, 4.5);
     }
   }
 
@@ -128,7 +138,7 @@ void main() {
     vec4 b = texelFetch(uObj, ivec2(1, i), 0);
     vec4 c = texelFetch(uObj, ivec2(2, i), 0); // yaw, rough, blend, carve
     int type = int(a.w + 0.5);
-    float reach = length(b.xyz) * (type == 4 ? 1.0 + b.z : 1.0) + c.y * 2.0 + c.z + 3.0;
+    float reach = length(b.xyz) * 1.4 * (type == 4 ? 1.0 + b.z : 1.0) + c.y * 2.0 + c.z + 3.0;
     if (type == 4) reach = b.y + b.x * (1.0 + b.z) + 3.0;
     vec3 q = wp - a.xyz;
     if (type != 1 && length(q) > reach + BAND_F && c.w < 0.5) continue;
@@ -151,7 +161,7 @@ void main() {
     float f2 = fract(h2);
     float lay2 = mix(hash11(floor(h2) + 40.0), hash11(floor(h2) + 41.0), smoothstep(0.7, 1.0, f2)) - 0.5;
     float groove = 1.0 - smoothstep(0.0, 0.16, min(f, 1.0 - f));
-    d += uStrata * (lay * 0.8 + lay2 * 0.36 + groove * 0.1);
+    d += uStrata * (lay * 0.55 + lay2 * 0.22 + groove * 0.07) * smoothstep(-0.5, 0.6, nz(sp.zyx * 0.13).r * 2.0 - 0.7);
     // vertical fluting (dripstone curtains)
     vec4 fl = nz(vec3(sp.x * 0.75, sp.y * 0.09, sp.z * 0.75));
     vec4 fl2 = nz(vec3(sp.x * 1.7, sp.y * 0.16, sp.z * 1.7));
@@ -159,6 +169,9 @@ void main() {
     // karst pockets and cracks
     d += uPits * (0.5 - nz(sp * 0.42).a) * 0.9;
     d += (nC.r - 0.5) * 0.35 * uRough;
+    // broken rock: sharp creases and knobs at two scales
+    d += (abs(nz(sp * 0.19).r - 0.5) * 2.6 - 0.34) * uRough;
+    d += (abs(nz(sp.yzx * 0.47).a - 0.5) * 1.1 - 0.15) * uRough;
   }
 
   // floor

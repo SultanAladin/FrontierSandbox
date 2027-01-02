@@ -49,6 +49,25 @@ const water: WaterParams = {
 };
 
 export const DEMOS: Record<DemoId, DemoDef> = {
+  mountain: {
+    id: "mountain",
+    label: "Mountain",
+    blurb: "Erosion test massif",
+    toolsName: "Erosion",
+    style: 0,
+    volMin: [-48, -6, -48],
+    volSize: [96, 48, 96],
+    look: { ...defaultLook, palette: "granite", sunAzimuth: 55, sunElevation: 34, sunIntensity: 1.35, ambient: 0.8, exposure: 1, shafts: 0, bloom: 0.15, fog: 0.15, moss: 0.25, headlamp: 0, flakes: 0.6 },
+    water: { ...water, mode: "channels", level: 0.4, flow: 0.7, ripple: 0.5 },
+    mapCut: 100,
+    spawn: { pos: [20, 8, 34], target: [0, 8, 0] },
+    views: [
+      { id: "overview", label: "Overview", pos: [69, 54, 68], target: [7, 4, -6], mode: "orbit" },
+      { id: "flank", label: "Gullies", pos: [22, 25, 30], target: [-2, 12, -2], mode: "orbit" },
+      { id: "valley", label: "Valley", pos: [-36, 11, 36], target: [-2, 8, 0], mode: "orbit" },
+      { id: "top", label: "Top down", pos: [1, 112, 8], target: [0, 0, 0], mode: "orbit" },
+    ],
+  },
   canyon: {
     id: "canyon",
     label: "Canyon",
@@ -58,7 +77,7 @@ export const DEMOS: Record<DemoId, DemoDef> = {
     volMin: [-48, -6, -48],
     volSize: [96, 42, 96],
     look: { ...defaultLook, sunIntensity: 1, ambient: 0.65, exposure: 0.85, shafts: 0.12, bloom: 0.2 },
-    water,
+    water: { ...water, mode: "channels" },
     mapCut: 100,
     spawn: { pos: [11, 3, 16], target: [-10, 2, 15] },
     views: [
@@ -135,7 +154,7 @@ export const DEMOS: Record<DemoId, DemoDef> = {
   },
 };
 
-export const DEMO_ORDER: DemoId[] = ["canyon", "cavern", "arches", "karst"];
+export const DEMO_ORDER: DemoId[] = ["mountain", "canyon", "cavern", "arches", "karst"];
 
 /* ------------------------------------------------------------------ tools */
 
@@ -167,6 +186,7 @@ export const TOOLS: Record<CaveType, ToolInfo> = {
 };
 
 export const TOOLSETS: Record<DemoId, CaveType[]> = {
+  mountain: [],
   canyon: [],
   cavern: ["chamber", "passage", "shaft", "pillar", "stairs", "ledge", "boulder", "pool", "lantern", "spring"],
   arches: ["wall", "passage", "pillar", "boulder", "ledge", "chamber", "pool", "spring", "lantern"],

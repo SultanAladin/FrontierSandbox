@@ -1,3 +1,6 @@
+import ErosionWorker from "../erosion/worker?worker&inline";
+import { defaultErosion, HARD_TABLE, type ErosionParams, type ErosionResult, type MountainParams, type WorkerMessage } from "../erosion/types";
+import { FALLS_FS } from "./shaders/falls";
 import { MAX_PARTICLES, Particles, STRIDE } from "../sim/particles";
 import { MAX_GRASS, scatterGrass } from "../sim/vegetation";
 import { WaterSim } from "../sim/water";
@@ -35,7 +38,7 @@ const CARVES: CaveType[] = ["chamber", "passage", "shaft"];
 
 export type Tool = "camera" | "splash" | "boulder" | "pour" | "place";
 
-export type SceneInput = { kind: "canyon"; scene: Scene } | { kind: "cave"; cave: CaveScene };
+export type SceneInput = { kind: "mountain"; mountain: MountainParams } | { kind: "canyon"; scene: Scene } | { kind: "cave"; cave: CaveScene };
 
 export interface EngineStats {
   fps: number;
@@ -46,6 +49,9 @@ export interface EngineStats {
   bakeMs: number;
   ready: boolean;
   particles: number;
+  /** what the erosion worker is doing */
+  stage: string;
+  erosion: string;
 }
 
 interface Task {
@@ -89,6 +95,18 @@ interface BakeJob {
   demo: DemoDef;
   vol: Volume;
   start: number;
+  erosion: ErosionParams;
+  waterLevel: number;
+  /** set once the GPU bake is done and the volume is being read back or eroded */
+  post?: { slice: number; dist: Float32Array; aux: Float32Array; extra: Float32Array | null; worker: Worker | null };
+}
+
+/** per-volume results of the erosion pass */
+interface Eroded {
+  map: WebGLTexture;
+  layer: number;
+  snow: number;
+  result: Omit<ErosionResult, "dist" | "aux" | "map">;
 }
 
 interface Targets {
@@ -130,7 +148,7 @@ export class TerrainEngine {
   tool: Tool = "camera";
 
   private gl: WebGL2RenderingContext;
-  private progs: Record<"noise" | "bake" | "cave" | "light" | "scene" | "water" | "particle" | "grass" | "post", Program>;
+  private progs: Record<"falls" | "noise" | "bake" | "cave" | "light" | "scene" | "water" | "particle" | "grass" | "post", Program>;
   private fbo: WebGLFramebuffer;
   private vao: WebGLVertexArrayObject;
   private particleVao: WebGLVertexArrayObject;
@@ -155,6 +173,9 @@ export class TerrainEngine {
   private floatBlend: boolean;
 
   private demo: DemoDef = DEMOS.canyon;
+  private eroded: Eroded | null = null;
+  private eroView = 0;
+  private eroDummy: WebGLTexture;
   private front: { vol: Volume; built: Built; demo: DemoDef } | null = null;
   private spare: Volume | null = null;
   private job: BakeJob | null = null;
@@ -185,7 +206,7 @@ export class TerrainEngine {
   private pouring: Vec3 | null = null;
   private emitCarry: number[] = [];
   private pourCarry = 0;
-  private stats: EngineStats = { fps: 0, progress: 0, baking: false, primitives: 0, voxels: 0, bakeMs: 0, ready: false, particles: 0 };
+  private stats: EngineStats = { fps: 0, progress: 0, baking: false, primitives: 0, voxels: 0, bakeMs: 0, ready: false, particles: 0, stage: "", erosion: "" };
   private cleanup: (() => void)[] = [];
   private disposed = false;
 
@@ -204,6 +225,7 @@ export class TerrainEngine {
     gl.bindVertexArray(this.vao);
     this.progs = {
       noise: createProgram(gl, NOISE_FS),
+      falls: createProgram(gl, FALLS_FS),
       bake: createProgram(gl, BAKE_FS),
       cave: createProgram(gl, CAVE_FS),
       light: createProgram(gl, LIGHT_FS),
@@ -219,6 +241,7 @@ export class TerrainEngine {
     this.segTex = createDataTexture(gl, 3, MAX_SEGMENTS);
     this.objTex = createDataTexture(gl, 3, MAX_OBJECTS);
     this.water = new WaterSim(gl);
+    this.eroDummy = createTexture2D(gl, 1, 1, gl.RGBA16F, gl.LINEAR);
 
     const instanced = (bytes: number, attribs: [number, number][], stride: number) => {
       const vao = gl.createVertexArray()!;
@@ -268,7 +291,7 @@ export class TerrainEngine {
   setDemo(demo: DemoDef) {
     if (demo.id === this.demo.id) return;
     this.demo = demo;
-    this.job = null;
+    this.cancelJob();
     this.front = null;
     this.lightReady = false;
     this.grassCount = 0;
@@ -277,6 +300,17 @@ export class TerrainEngine {
     this.pouring = null;
     this.stats.ready = false;
     this.emit();
+  }
+
+  setErosionView(view: number) {
+    if (view === this.eroView) return;
+    this.eroView = view;
+    this.dirty = true;
+  }
+
+  private cancelJob() {
+    this.job?.post?.worker?.terminate();
+    this.job = null;
   }
 
   setOverlayData(splines: Spline[], objects: CaveObject[]) {
@@ -315,13 +349,16 @@ export class TerrainEngine {
   }
 
   /** Start (or restart) a GPU bake of the scene into the spare volume. */
-  bake(input: SceneInput, quality: Quality) {
+  bake(input: SceneInput, quality: Quality, erosion: ErosionParams = defaultErosion) {
     const gl = this.gl;
     const demo = this.demo;
-    const canyon = input.kind === "canyon";
+    this.cancelJob();
+    const canyon = input.kind !== "cave";
     const max3d = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) as number;
     const res: Vec3 = canyon
-      ? CANYON_RES[quality]
+      ? input.kind === "mountain"
+        ? [CANYON_RES[quality][0], Math.ceil(demo.volSize[1] / (demo.volSize[0] / CANYON_RES[quality][0]) / 4) * 4, CANYON_RES[quality][2]]
+        : CANYON_RES[quality]
       : (demo.volSize.map((s) => Math.min(max3d, Math.ceil(s / CAVE_VOXEL[quality] / 4) * 4)) as Vec3);
     const format = canyon ? gl.RG16F : gl.RGBA16F;
     if (!this.spare || this.spare.res.join() !== res.join() || this.spare.format !== format) {
@@ -332,7 +369,9 @@ export class TerrainEngine {
 
     let built: Built;
     let tasks: Task[] = [];
-    if (input.kind === "canyon") {
+    if (input.kind === "mountain") {
+      built = { primitives: 1, lights: [], emitters: [], canyon: null, input };
+    } else if (input.kind === "canyon") {
       const scene = buildScene(input.scene);
       this.uploadCanyon(scene);
       // a small waterfall spilling off the gorge rim
@@ -348,10 +387,11 @@ export class TerrainEngine {
         for (let y = 0; y < res[1]; y += th)
           for (let x = 0; x < res[0]; x += tw) tasks.push({ x, y, z, w: Math.min(tw, res[0] - x), h: Math.min(th, res[1] - y), d: 1 });
     }
-    this.job = { tasks, next: 0, built, demo, vol: this.spare, start: performance.now() };
+    this.job = { tasks, next: 0, built, demo, vol: this.spare, start: performance.now(), erosion, waterLevel: this.waterParams.level };
     this.batch = 2;
     this.stats.baking = true;
     this.stats.progress = 0;
+    this.stats.stage = "Sculpting the SDF";
     this.stats.primitives = built.primitives;
     this.stats.voxels = res[0] * res[1] * res[2];
     this.emit();
@@ -509,7 +549,7 @@ export class TerrainEngine {
     const gl = this.gl;
     const job = this.job!;
     if (job.next >= job.tasks.length) {
-      this.finishBake(job);
+      this.stepErosion(job);
       return;
     }
     const input = job.built.input;
@@ -568,12 +608,123 @@ export class TerrainEngine {
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.fence();
-    this.stats.progress = (job.next / job.tasks.length) * 0.8;
+    this.stats.progress = (job.next / job.tasks.length) * 0.4;
+    this.stats.stage = "Sculpting the SDF";
     this.emit();
   }
 
-  private finishBake(job: BakeJob) {
+  /** Read the baked voxels back a few slices per frame, then hand them to the erosion worker. */
+  private stepErosion(job: BakeJob) {
     const gl = this.gl;
+    const [nx, ny, nz] = job.vol.res;
+    const input = job.built.input;
+    const cave = input.kind === "cave";
+    if (!job.post) {
+      const n = nx * ny * nz;
+      job.post = { slice: input.kind === "mountain" ? nz : 0, dist: new Float32Array(n), aux: new Float32Array(n), extra: cave ? new Float32Array(n) : null, worker: null };
+    }
+    const post = job.post;
+    if (post.worker) return;
+    if (post.slice < nz) {
+      const pixels = new Float32Array(nx * ny * 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      for (const end = Math.min(nz, post.slice + 24); post.slice < end; post.slice++) {
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, job.vol.tex, 0, post.slice);
+        gl.readPixels(0, 0, nx, ny, gl.RGBA, gl.FLOAT, pixels);
+        const o = post.slice * nx * ny;
+        for (let i = 0; i < nx * ny; i++) {
+          post.dist[o + i] = pixels[i * 4];
+          post.aux[o + i] = pixels[i * 4 + 1];
+          if (post.extra) post.extra[o + i] = pixels[i * 4 + 2];
+        }
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.stats.progress = 0.4 + 0.08 * (post.slice / nz);
+      this.emit();
+      return;
+    }
+    const worker = new ErosionWorker();
+    post.worker = worker;
+    const fail = (message: string) => {
+      worker.terminate();
+      if (this.job !== job) return;
+      this.job = null;
+      this.stats.baking = false;
+      this.stats.ready = true;
+      this.stats.erosion = `Erosion failed: ${message}`;
+      this.emit();
+    };
+    worker.onerror = (e) => fail(e.message);
+    worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
+      if (this.job !== job || this.disposed) return worker.terminate();
+      const m = e.data;
+      if (m.type === "progress") {
+        this.stats.progress = 0.48 + 0.34 * m.value;
+        this.stats.stage = m.label;
+        this.emit();
+      } else if (m.type === "error") fail(m.message);
+      else {
+        worker.terminate();
+        this.finishBake(job, m.result);
+      }
+    };
+    worker.postMessage(
+      {
+        params: job.erosion,
+        mountain: input.kind === "mountain" ? input.mountain : null,
+        dist: post.dist,
+        aux: post.aux,
+        res: job.vol.res,
+        volMin: job.demo.volMin,
+        volSize: job.demo.volSize,
+        mode: cave ? "floor" : "top",
+        caveStyle: job.demo.style,
+        simN: SIM_N,
+        waterLevel: job.waterLevel,
+        keepOut: job.demo.views.filter((v) => v.mode === "explore").map((v) => v.pos),
+      },
+      [post.dist.buffer, post.aux.buffer],
+    );
+  }
+
+  private uploadEroded(job: BakeJob, r: ErosionResult) {
+    const gl = this.gl;
+    const [nx, ny, nz] = job.vol.res;
+    const extra = job.post!.extra;
+    const rg = job.vol.format === gl.RG16F;
+    const ch = rg ? 2 : 4;
+    const slice = new Float32Array(nx * ny * ch);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_3D, job.vol.tex);
+    for (let z = 0; z < nz; z++) {
+      const o = z * nx * ny;
+      for (let i = 0; i < nx * ny; i++) {
+        slice[i * ch] = r.dist[o + i];
+        slice[i * ch + 1] = r.aux[o + i];
+        if (!rg) {
+          slice[i * ch + 2] = extra ? extra[o + i] : 0;
+          slice[i * ch + 3] = 1;
+        }
+      }
+      gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, z, nx, ny, 1, rg ? gl.RG : gl.RGBA, gl.FLOAT, slice);
+    }
+    if (this.eroded) gl.deleteTexture(this.eroded.map);
+    const map = createTexture2D(gl, r.mapW, r.mapH, gl.RGBA16F, gl.LINEAR);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, r.mapW, r.mapH, gl.RGBA, gl.FLOAT, r.map);
+    const input = job.built.input;
+    this.eroded = {
+      map,
+      layer: job.erosion.layer,
+      snow: input.kind === "mountain" ? input.mountain.snow : 0,
+      result: { mapW: r.mapW, mapH: r.mapH, simFloor: r.simFloor, simTop: r.simTop, simDepth: r.simDepth, simSource: r.simSource, info: r.info },
+    };
+    const i = r.info;
+    this.stats.erosion = `${(i.droplets / 1000).toFixed(0)}k droplets · ${Math.round(i.removed).toLocaleString()} m³ rock cut · ${(i.ms / 1000).toFixed(1)} s`;
+  }
+
+  private finishBake(job: BakeJob, result: ErosionResult) {
+    const gl = this.gl;
+    this.uploadEroded(job, result);
     const previous = this.front;
     this.front = { vol: job.vol, built: job.built, demo: job.demo };
     this.spare = previous ? previous.vol : null;
@@ -581,7 +732,10 @@ export class TerrainEngine {
     this.stats.bakeMs = performance.now() - job.start;
 
     // water floor and vegetation come straight from the SDF
-    this.water.setTerrain(job.vol.tex, job.demo.volMin, job.demo.volSize, this.waterParams.level);
+    const e = this.eroded!.result;
+    // caves keep the GPU floor (it knows about roofs); open terrain uses the eroded surface
+    if (job.built.input.kind === "cave") this.water.setTerrain(job.vol.tex, job.demo.volMin, job.demo.volSize, this.waterParams.level);
+    else this.water.setEroded(job.demo.volMin, job.demo.volSize, e.simFloor, e.simTop, e.simDepth, e.simSource, this.waterParams.level);
     this.particles.clear();
     const input = job.built.input;
     this.grassCount = 0;
@@ -594,6 +748,7 @@ export class TerrainEngine {
     }
 
     const res = job.demo.volSize.map((s) => Math.ceil(s / 0.75)) as Vec3;
+    this.stats.stage = "Lighting";
     if (!this.light || this.light.res.join() !== res.join()) {
       if (this.light) gl.deleteTexture(this.light.tex);
       gl.activeTexture(gl.TEXTURE7);
@@ -681,7 +836,7 @@ export class TerrainEngine {
       if (light.pass === 1) this.renderMap();
       this.emit();
     } else if (!this.lightReady) {
-      this.stats.progress = 0.8 + 0.2 * (light.slice / light.res[2]);
+      this.stats.progress = 0.82 + 0.18 * (light.slice / light.res[2]);
       this.emit();
     }
   }
@@ -745,7 +900,7 @@ export class TerrainEngine {
     gl.uniform1f(p.loc("uAmbient"), l.ambient);
     gl.uniform1f(p.loc("uFog"), l.fog);
     gl.uniform1f(p.loc("uMoss"), l.moss);
-    gl.uniform1f(p.loc("uCutY"), ortho ? (front.demo.id === "canyon" ? 100 : front.demo.mapCut) : l.cutY);
+    gl.uniform1f(p.loc("uCutY"), ortho ? (front.demo.style === 0 ? 100 : front.demo.mapCut) : l.cutY);
     gl.uniform1f(p.loc("uCutZ"), ortho ? 100 : l.cutZ);
     gl.uniform1f(p.loc("uWaterLevel"), this.waterParams.level);
     gl.uniform1i(p.loc("uWater"), this.waterParams.enabled ? 1 : 0);
@@ -762,6 +917,15 @@ export class TerrainEngine {
     gl.uniform1f(p.loc("uFlakes"), l.flakes);
     gl.uniform1f(p.loc("uFlakeSize"), l.flakeSize);
     gl.uniform1f(p.loc("uCoat"), l.clearcoat);
+    const ero = this.eroded;
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, ero ? ero.map : this.eroDummy);
+    gl.uniform1i(p.loc("uEro"), 8);
+    gl.uniform1i(p.loc("uEroOn"), ero ? 1 : 0);
+    gl.uniform1i(p.loc("uEroView"), ortho ? 0 : this.eroView);
+    gl.uniform1fv(p.loc("uHard[0]"), HARD_TABLE);
+    gl.uniform1f(p.loc("uLayer"), ero ? ero.layer : 2);
+    gl.uniform1f(p.loc("uSnow"), ero ? ero.snow : 0);
   }
 
   private cameraUniforms(p: Program, w: number, h: number) {
@@ -852,6 +1016,8 @@ export class TerrainEngine {
         gl.drawArrays(gl.TRIANGLES, 0, (SIM_N - 1) * (SIM_N - 1) * 6);
       }
 
+      this.drawFalls(t, front);
+
       const n = this.particles.pack();
       if (n > 0) {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.particleBuf);
@@ -904,6 +1070,47 @@ export class TerrainEngine {
     gl.bindTexture(gl.TEXTURE_2D, t.comp);
     gl.generateMipmap(gl.TEXTURE_2D);
     this.post(t.comp, this.canvas.width, this.canvas.height, debug && this.look.debugView !== 5, front.demo.style);
+  }
+
+  /** Continuous raymarched waterfalls, from the lip down to whatever they land on. */
+  private drawFalls(t: Targets, front: { built: Built }) {
+    const gl = this.gl;
+    if (!this.waterParams.enabled || !this.water.ready) return;
+    const falls = front.built.emitters.filter((e) => e.width > 0);
+    if (!falls.length) return;
+    const p = this.progs.falls;
+    gl.useProgram(p.prog);
+    this.material(p, false);
+    this.cameraUniforms(p, t.w, t.h);
+    this.bindTex(3, gl.TEXTURE_2D, t.scene, p, "uScene");
+    gl.uniform1f(p.loc("uTime"), this.time);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    for (const e of falls) {
+      const speed = Math.max(0.4, Math.hypot(e.velocity[0], e.velocity[2]));
+      const dir = [e.velocity[0] / speed || 0, 0, e.velocity[2] / speed || (e.velocity[0] ? 0 : 1)];
+      // follow the arc until it meets rock or water
+      let base = e.pos[1] - 20;
+      for (let s = 0.15; s < 2.5; s += 0.05) {
+        const y = e.pos[1] - 4.905 * s * s;
+        const c = this.water.sample(e.pos[0] + dir[0] * speed * s, e.pos[2] + dir[2] * speed * s);
+        const surface = c.floor + (c.floor < 500 ? c.depth : 0);
+        if (surface < 500 && y <= surface) {
+          base = surface;
+          break;
+        }
+      }
+      gl.uniform3fv(p.loc("uLip"), e.pos);
+      gl.uniform3fv(p.loc("uDir"), dir);
+      gl.uniform1f(p.loc("uSpeed"), speed);
+      gl.uniform1f(p.loc("uWidth"), e.width);
+      gl.uniform1f(p.loc("uBase"), base);
+      gl.uniform1f(p.loc("uAmount"), clamp(0.45 + e.flow * 0.5, 0.3, 1.4));
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
   }
 
   private post(tex: WebGLTexture, w: number, h: number, raw: boolean, style: number) {
@@ -1010,6 +1217,7 @@ export class TerrainEngine {
         ctx.fillText(label, sp[0] + 8, sp[1] - 6);
       }
     };
+    if (this.demo.id === "mountain") return;
     if (this.demo.id === "canyon") {
       for (const s of this.splines) {
         if (!s.enabled) continue;
@@ -1374,6 +1582,9 @@ export class TerrainEngine {
 
   dispose() {
     this.disposed = true;
+    this.cancelJob();
+    if (this.eroded) this.gl.deleteTexture(this.eroded.map);
+    this.gl.deleteTexture(this.eroDummy);
     cancelAnimationFrame(this.raf);
     this.cleanup.forEach((f) => f());
     const gl = this.gl;

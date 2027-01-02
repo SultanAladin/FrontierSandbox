@@ -15,7 +15,7 @@ import { MATERIAL } from "./shaders/material";
 export type LiquidMode = "raymarch" | "screen" | "mesh" | "sprites";
 
 const TEX_W = 1024; // particle data texture width, two texels per particle
-const LIST = 64; // max particles per tile
+const LIST = 128; // max particles per tile, nearest first
 
 const SHADE = /* glsl */ `
 ${MATERIAL}
@@ -78,7 +78,7 @@ flat in int vRow;
 flat in int vCount;
 out vec4 outColor;
 
-const int NEAR = 24;
+const int NEAR = 48;
 vec4 A[NEAR]; // head, radius
 vec4 B[NEAR]; // tail, speed
 int count = 0;
@@ -132,7 +132,7 @@ void main() {
   float speed = 0.0, d = 1.0, closest = 1e3, tc = t;
   float pix = 2.0 * uTanFov / uRes.y;
   bool hit = false;
-  for (int i = 0; i < 40; i++) {
+  for (int i = 0; i < 64; i++) {
     d = field(ro + rd * t, k, speed);
     float cover = d / (t * pix);
     if (cover < closest) { closest = cover; tc = t; }
@@ -604,7 +604,16 @@ export class LiquidRenderer {
     const { buffer: b, camPos: c, right: r, up: u, forward: fw } = f;
     const focal = f.h / (2 * f.tanFov);
     let n = 0;
+    // front to back, so that a crowded tile only ever drops what is hidden anyway
+    const order: number[] = [];
+    const depth = new Float32Array(f.count);
     for (let i = 0; i < f.count; i++) {
+      const o = i * STRIDE;
+      depth[i] = (b[o] - c[0]) * fw[0] + (b[o + 1] - c[1]) * fw[1] + (b[o + 2] - c[2]) * fw[2];
+      order.push(i);
+    }
+    order.sort((a, z) => depth[a] - depth[z]);
+    for (const i of order) {
       const o = i * STRIDE;
       const kind = b[o + 7];
       if (kind !== 0 && kind !== 4) continue;
@@ -628,7 +637,7 @@ export class LiquidRenderer {
       const ay = f.h / 2 + ((x * u[0] + y * u[1] + z * u[2]) / cz) * focal;
       const bx = f.w / 2 + ((tx * r[0] + ty * r[1] + tz * r[2]) / tcz) * focal;
       const by = f.h / 2 + ((tx * u[0] + ty * u[1] + tz * u[2]) / tcz) * focal;
-      const pr = Math.min(80, (radius * 1.7 * focal) / Math.min(cz, tcz)) + 1;
+      const pr = Math.min(220, (radius * 1.7 * focal) / Math.min(cz, tcz)) + 1;
       const x0 = Math.max(0, Math.floor((Math.min(ax, bx) - pr) / size));
       const x1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx) + pr) / size));
       const y0 = Math.max(0, Math.floor((Math.min(ay, by) - pr) / size));

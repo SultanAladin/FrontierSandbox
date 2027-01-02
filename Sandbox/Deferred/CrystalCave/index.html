@@ -1,0 +1,1243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Crystal Cave - Grand Halls</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:#070a1c; font-family:Segoe UI, Arial, sans-serif; }
+  canvas { display:block; }
+  #hud { position:fixed; left:14px; top:12px; color:#cfd8ff; font-size:12px; line-height:1.6;
+         background:rgba(6,8,24,.6); padding:10px 14px; border-radius:8px; pointer-events:none; }
+  #map { position:fixed; right:14px; top:12px; border-radius:8px; background:rgba(6,8,24,.6); }
+  #load { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+          background:#070a1c; color:#b9a8ff; font-size:20px; letter-spacing:4px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="hud"></div>
+<canvas id="map" width="160" height="240"></canvas>
+<div id="load">CARVING STONE AND GROWING CRYSTALS...</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* =====================================================================
+   1. CAVE LIBRARY  (shared by the main thread and the mesh workers)
+   ===================================================================== */
+function CaveLib() {
+  const PERIOD = 360;
+  const VOXEL = 1.5;
+  const CELLS = 24;
+  const CHUNK = VOXEL * CELLS; // 36 m
+
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const sm = (a, b, x) => {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const local = z => ((z % PERIOD) + PERIOD) % PERIOD;
+
+  function hash(x, y, z) {
+    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 1274126177);
+    h = Math.imul(h ^ (h >>> 13), 1103515245);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  }
+  function noise(x, y, z) {
+    const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+    let fx = x - ix, fy = y - iy, fz = z - iz;
+    fx = fx * fx * (3 - 2 * fx);
+    fy = fy * fy * (3 - 2 * fy);
+    fz = fz * fz * (3 - 2 * fz);
+    const a = mix(hash(ix, iy, iz), hash(ix + 1, iy, iz), fx);
+    const b = mix(hash(ix, iy + 1, iz), hash(ix + 1, iy + 1, iz), fx);
+    const c = mix(hash(ix, iy, iz + 1), hash(ix + 1, iy, iz + 1), fx);
+    const d = mix(hash(ix, iy + 1, iz + 1), hash(ix + 1, iy + 1, iz + 1), fx);
+    return mix(mix(a, b, fy), mix(c, d, fy), fz);
+  }
+  const ridge = (x, y, z) => 1 - Math.abs(noise(x, y, z) * 2 - 1);
+
+  /* ---------- layout ---------- */
+  const pathX = z => 14 * Math.sin(z * 0.012) + 6 * Math.sin(z * 0.029 + 1.7);
+  const pathY = z => 4 * Math.sin(z * 0.014) + 1.2 * Math.sin(z * 0.035 + 2);
+  const chamber = z => {
+    const l = local(z);
+    return sm(182, 220, l) * (1 - sm(305, 350, l));
+  };
+  const split = z => {
+    const t = clamp((local(z) - 15) / 155, 0, 1);
+    return Math.pow(Math.sin(Math.PI * t), 2);
+  };
+  function branch(z, b) {
+    const s = split(z), rise = sm(0.5, 1, s);
+    return {
+      x: pathX(z) + (b ? 1 : -1) * 33 * s,
+      y: pathY(z) + (b ? -2.5 : 4) * rise
+    };
+  }
+  function road(x, z) {
+    const a = branch(z, 0), b = branch(z, 1);
+    return mix(a.y, b.y, sm(-9, 9, x - pathX(z)));
+  }
+  const weave = z => 5 * Math.sin(z * 0.05) + 2 * Math.sin(z * 0.023 + 1);
+  const laneX = (z, b) => branch(z, b).x + weave(z);
+  const laneHalf = z => {
+    const q = Math.max(0, -Math.cos(z * Math.PI * 2 / 24));
+    return 7 + 3.5 * chamber(z) - 2 * Math.pow(q, 4);
+  };
+
+  function floorH(x, z) {
+    const dl = Math.min(Math.abs(x - laneX(z, 0)), Math.abs(x - laneX(z, 1)));
+    const w = laneHalf(z);
+    const out = sm(w, w + 8, dl);
+    let h = road(x, z) + 0.25 * (noise(x * 0.15, 0.5, z * 0.15) - 0.5);
+    h += out * (noise(x * 0.06, 3.5, z * 0.06) - 0.54) * 6.5;
+    return h;
+  }
+
+  const radii = z => {
+    const c = chamber(z);
+    const m = Math.exp(-Math.pow((local(z) - 178) / 9, 2));   // dark rock mouth
+    return {
+      rx: 28 + 36 * c - 8 * m + 2 * Math.sin(z * 0.047),
+      ry: 20 + 24 * c - 5 * m + 2 * Math.sin(z * 0.037 + 2)
+    };
+  };
+
+  /* Signed field: negative = air, positive = rock */
+  function field(x, y, z) {
+    const { rx, ry } = radii(z);
+    const a = branch(z, 0), b = branch(z, 1);
+    const ell = br => {
+      const dx = (x - br.x) / rx;
+      const dy = (y - br.y - ry * 0.35) / ry;
+      return (Math.sqrt(dx * dx + dy * dy) - 1) * Math.min(rx, ry);
+    };
+    const e0 = ell(a), e1 = ell(b);
+    const h = clamp(0.5 + (e1 - e0) / 10, 0, 1);
+    let d = mix(e1, e0, h) - 5 * h * (1 - h);
+    if (d > -14 && d < 14) {
+      d += (ridge(x * 0.05, y * 0.075, z * 0.05) - 0.55) * 12;
+      d += (ridge(x * 0.16, y * 0.2, z * 0.16) - 0.5) * 3.5;
+    }
+    for (const br of [a, b]) {
+      d = Math.min(d, Math.max(Math.abs(x - br.x) - 18, y - br.y - 13));
+    }
+    return Math.max(d, floorH(x, z) - y);
+  }
+
+  /* ---------- surface nets mesher ---------- */
+  function buildChunk(k) {
+    let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+    for (let i = 0; i <= 8; i++) {
+      const z = (k + i / 8) * CHUNK;
+      const { rx, ry } = radii(z);
+      for (const br of [branch(z, 0), branch(z, 1)]) {
+        x0 = Math.min(x0, br.x - rx - 11);
+        x1 = Math.max(x1, br.x + rx + 11);
+        y0 = Math.min(y0, br.y - 8);
+        y1 = Math.max(y1, br.y + ry * 1.35 + 11);
+      }
+    }
+    const gx = Math.floor(x0 / VOXEL), gy = Math.floor(y0 / VOXEL), gz = k * CELLS - 1;
+    const nx = Math.ceil(x1 / VOXEL) - gx + 1;
+    const ny = Math.ceil(y1 / VOXEL) - gy + 1;
+    const nz = CELLS + 2;
+    const F = new Float32Array(nx * ny * nz);
+    const id = (i, j, l) => i + nx * (j + ny * l);
+
+    for (let l = 0; l < nz; l++)
+      for (let j = 0; j < ny; j++)
+        for (let i = 0; i < nx; i++)
+          F[id(i, j, l)] = field((gx + i) * VOXEL, (gy + j) * VOXEL, (gz + l) * VOXEL);
+
+    const vid = new Int32Array(nx * ny * nz).fill(-1);
+    const pos = [], nor = [], flo = [], index = [];
+    const corners = [[0,0,0],[1,0,0],[0,1,0],[1,1,0],[0,0,1],[1,0,1],[0,1,1],[1,1,1]];
+    const edges = [[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
+    const v = new Float32Array(8);
+
+    for (let l = 0; l < nz - 1; l++)
+    for (let j = 0; j < ny - 1; j++)
+    for (let i = 0; i < nx - 1; i++) {
+      let mask = 0;
+      for (let c = 0; c < 8; c++) {
+        v[c] = F[id(i + corners[c][0], j + corners[c][1], l + corners[c][2])];
+        if (v[c] < 0) mask |= 1 << c;
+      }
+      if (mask === 0 || mask === 255) continue;
+      let px = 0, py = 0, pz = 0, n = 0;
+      for (const [a, b] of edges) {
+        if ((v[a] < 0) === (v[b] < 0)) continue;
+        const t = v[a] / (v[a] - v[b]);
+        px += mix(corners[a][0], corners[b][0], t);
+        py += mix(corners[a][1], corners[b][1], t);
+        pz += mix(corners[a][2], corners[b][2], t);
+        n++;
+      }
+      px /= n; py /= n; pz /= n;
+      let ax = 0, ay = 0, az = 0;
+      for (let c = 0; c < 8; c++) {
+        ax -= v[c] * (corners[c][0] ? 1 : -1);
+        ay -= v[c] * (corners[c][1] ? 1 : -1);
+        az -= v[c] * (corners[c][2] ? 1 : -1);
+      }
+      const len = Math.hypot(ax, ay, az) || 1;
+      const wx = (gx + i + px) * VOXEL, wy = (gy + j + py) * VOXEL, wz = (gz + l + pz) * VOXEL;
+      vid[id(i, j, l)] = pos.length / 3;
+      pos.push(wx, wy, wz);
+      nor.push(ax / len, ay / len, az / len);
+      flo.push(wy < floorH(wx, wz) + 1 && ay / len > 0.55 ? 1 : 0);
+    }
+
+    function tri(a, b, c) {
+      const ux = pos[b*3] - pos[a*3], uy = pos[b*3+1] - pos[a*3+1], uz = pos[b*3+2] - pos[a*3+2];
+      const wx = pos[c*3] - pos[a*3], wy = pos[c*3+1] - pos[a*3+1], wz = pos[c*3+2] - pos[a*3+2];
+      const s = (uy*wz - uz*wy) * (nor[a*3] + nor[b*3] + nor[c*3])
+              + (uz*wx - ux*wz) * (nor[a*3+1] + nor[b*3+1] + nor[c*3+1])
+              + (ux*wy - uy*wx) * (nor[a*3+2] + nor[b*3+2] + nor[c*3+2]);
+      if (s >= 0) index.push(a, b, c); else index.push(a, c, b);
+    }
+    function quad(a, b, c, d) {
+      const q = [vid[a], vid[b], vid[c], vid[d]];
+      if (q.some(n => n < 0)) return;
+      tri(q[0], q[1], q[2]);
+      tri(q[0], q[2], q[3]);
+    }
+    for (let l = 1; l <= CELLS; l++)
+    for (let j = 1; j < ny - 1; j++)
+    for (let i = 1; i < nx - 1; i++) {
+      const s = F[id(i, j, l)] < 0;
+      if (s !== F[id(i+1, j, l)] < 0) quad(id(i,j-1,l-1), id(i,j,l-1), id(i,j,l), id(i,j-1,l));
+      if (s !== F[id(i, j+1, l)] < 0) quad(id(i-1,j,l-1), id(i,j,l-1), id(i,j,l), id(i-1,j,l));
+      if (s !== F[id(i, j, l+1)] < 0) quad(id(i-1,j-1,l), id(i,j-1,l), id(i,j,l), id(i-1,j,l));
+    }
+    return {
+      k,
+      pos: new Float32Array(pos), nor: new Float32Array(nor),
+      flo: new Float32Array(flo), index: new Uint32Array(index)
+    };
+  }
+
+  return { PERIOD, CHUNK, clamp, mix, sm, local, noise, pathX, pathY, chamber, split,
+           branch, road, laneX, laneHalf, floorH, radii, field, buildChunk };
+}
+
+const C = CaveLib();
+const { PERIOD, CHUNK } = C;
+
+/* =====================================================================
+   2. RENDERER AND GENERATED STONE TEXTURE
+   ===================================================================== */
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x0b1030);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.2, 700);
+camera.rotation.order = 'YXZ';
+
+/* tileable fractured stone: RG = normal, B = height, A = crack mask */
+function stoneTexture(size) {
+  const hash = (x, y, s) => {
+    let h = Math.imul(x + s * 57, 374761393) ^ Math.imul(y - s * 131, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1103515245);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  };
+  const wrap = (i, n) => ((i % n) + n) % n;
+  function value(u, v, f) {
+    const x = u * f, y = v * f, ix = Math.floor(x), iy = Math.floor(y);
+    let fx = x - ix, fy = y - iy;
+    fx = fx * fx * (3 - 2 * fx);
+    fy = fy * fy * (3 - 2 * fy);
+    const h = (i, j) => hash(wrap(i, f), wrap(j, f), f);
+    return C.mix(C.mix(h(ix, iy), h(ix + 1, iy), fx),
+                 C.mix(h(ix, iy + 1), h(ix + 1, iy + 1), fx), fy);
+  }
+  function cells(u, v, n) {
+    const x = u * n, y = v * n, ix = Math.floor(x), iy = Math.floor(y);
+    let f1 = 9, f2 = 9, plane = 0;
+    for (let j = -1; j <= 1; j++)
+      for (let i = -1; i <= 1; i++) {
+        const cx = wrap(ix + i, n), cy = wrap(iy + j, n);
+        const dx = x - (ix + i + hash(cx, cy, 1)), dy = y - (iy + j + hash(cx, cy, 2));
+        const d = Math.hypot(dx, dy);
+        if (d < f1) {
+          f2 = f1;
+          f1 = d;
+          plane = hash(cx, cy, 3) + dx * (hash(cx, cy, 4) - 0.5) + dy * (hash(cx, cy, 5) - 0.5);
+        } else if (d < f2) f2 = d;
+      }
+    return { plane, crack: C.sm(0, 0.12, f2 - f1) };
+  }
+  const height = new Float32Array(size * size), crack = new Float32Array(size * size);
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const u = x / size, v = y / size;
+      const wu = u + (value(u, v, 6) - 0.5) * 0.09, wv = v + (value(v, u, 7) - 0.5) * 0.09;
+      const big = cells(wu, wv, 5), small = cells(wu, wv, 14);
+      let grain = 0, amp = 0.5;
+      for (let f = 8; f <= 128; f *= 2, amp *= 0.55) grain += value(u, v, f) * amp;
+      const i = y * size + x;
+      crack[i] = big.crack * (0.55 + 0.45 * small.crack);
+      height[i] = big.plane * 0.55 + small.plane * 0.18 + grain * 0.32 + crack[i] * 0.16;
+    }
+  const data = new Uint8Array(size * size * 4);
+  const at = (x, y) => height[wrap(y, size) * size + wrap(x, size)];
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const dx = (at(x + 1, y) - at(x - 1, y)) * 9, dy = (at(x, y + 1) - at(x, y - 1)) * 9;
+      const len = Math.hypot(dx, dy, 1), i = y * size + x;
+      data[i * 4] = (-dx / len * 0.5 + 0.5) * 255;
+      data[i * 4 + 1] = (-dy / len * 0.5 + 0.5) * 255;
+      data[i * 4 + 2] = C.clamp(height[i] * 0.85, 0, 1) * 255;
+      data[i * 4 + 3] = crack[i] * 255;
+    }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const NL = 24;
+const U = {
+  uTime: { value: 0 },
+  uLP:   { value: Array.from({ length: NL }, () => new THREE.Vector4(0, 0, 0, 1)) },
+  uLC:   { value: Array.from({ length: NL }, () => new THREE.Vector3()) },
+  uFwd:  { value: new THREE.Vector3(0, 0, 1) },
+  uLamp: { value: 1 },
+  uRock: { value: stoneTexture(512) }
+};
+
+const COMMON = `
+uniform float uTime, uLamp;
+uniform vec4 uLP[${NL}];
+uniform vec3 uLC[${NL}];
+uniform vec3 uFwd;
+
+float h3(vec3 p){ p = fract(p*.3183099+.1); p *= 17.; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float vn(vec3 p){
+  vec3 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x), mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x), mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y), f.z);
+}
+float chamberAt(float z){
+  float l = mod(z, ${PERIOD}.);
+  return smoothstep(182.,220.,l)*(1.-smoothstep(305.,350.,l));
+}
+vec3 hazeColour(vec3 p){
+  float c = chamberAt(p.z);
+  float n = vn(p*.02);
+  vec3 dark = vec3(.012,.022,.075);
+  vec3 glow = mix(vec3(.10,.34,.66), vec3(.62,.32,.74), smoothstep(.3,.7,n));
+  glow = mix(glow, vec3(.80,.68,.96), smoothstep(.62,.9,vn(p*.033+7.))*.7);
+  return mix(dark, glow, c*smoothstep(-2.,26.,p.y));
+}
+vec3 applyHaze(vec3 col, vec3 p){
+  float d = length(p - cameraPosition);
+  float a = 1. - exp(-max(d-22.,0.) * mix(.0062,.007,chamberAt(p.z)));
+  return mix(col, hazeColour(p), min(a,.9));
+}
+/* what glass and water see: dark floor, cool ceiling, soft bright openings */
+vec3 envColour(vec3 d, vec3 p){
+  float c = chamberAt(p.z);
+  vec3 col = mix(vec3(.010,.012,.04), vec3(.10,.18,.42), smoothstep(-.35,.7,d.y));
+  float panel = smoothstep(.52,.84, vn(d*vec3(3.2,1.4,3.2) + p*.012));
+  vec3 tone = mix(vec3(.22,.62,1.0), vec3(1.0,.56,.92), vn(d*1.7 + p*.017 + 4.));
+  return col + tone*panel*(.35 + c*1.05);
+}
+/* GGX highlights and wrapped diffuse from crystal lights and the camera lamp */
+float ggx(float nh, float rough){
+  float a = rough*rough, a2 = a*a;
+  float q = nh*nh*(a2-1.)+1.;
+  return min(a2/(3.14159*q*q)*.25, 12.);
+}
+void lights(vec3 p, vec3 n, vec3 v, float rough, out vec3 diff, out vec3 spec){
+  diff = vec3(0.); spec = vec3(0.);
+  for(int i=0;i<${NL};i++){
+    vec3 d = uLP[i].xyz - p;
+    float len = length(d);
+    float att = clamp(1. - len/uLP[i].w, 0., 1.);
+    if(att <= 0.) continue;
+    att *= att;
+    vec3 l = d/max(len,.001);
+    float nl = max(dot(n,l),0.);
+    diff += uLC[i] * att * (nl*.85+.15*max(dot(n,l)*.5+.5,0.));
+    spec += uLC[i] * att * nl * ggx(max(dot(n,normalize(l+v)),0.), rough);
+  }
+  vec3 tc = cameraPosition - p;
+  float cd = length(tc);
+  float cone = smoothstep(.70,.96, dot(-tc/cd, uFwd));
+  float fall = clamp(1.-cd/80.,0.,1.);
+  float la = uLamp * cone * fall * fall;
+  float nv = max(dot(n,v),0.);
+  diff += vec3(.62,.66,.8) * la * nv;
+  spec += vec3(.6,.65,.8) * la * nv * ggx(nv, rough);
+}
+vec4 finish(vec3 c){
+  c = (c*(2.51*c+.03))/(c*(2.43*c+.59)+.14);
+  return vec4(pow(clamp(c,0.,1.), vec3(1./2.2)), 1.);
+}
+`;
+
+/* ---------- stone and silt ---------- */
+const rockMat = new THREE.ShaderMaterial({
+  uniforms: U,
+  vertexShader: `
+    attribute float aFloor;
+    varying vec3 vP, vN; varying float vF;
+    void main(){
+      vec4 p = vec4(position,1.);
+      vec3 n = normal;
+      #ifdef USE_INSTANCING
+        mat3 m = mat3(instanceMatrix);
+        n = m * (n / vec3(dot(m[0],m[0]), dot(m[1],m[1]), dot(m[2],m[2])));
+        p = instanceMatrix * p;
+        vF = 0.;
+      #else
+        vF = aFloor;
+      #endif
+      vec4 w = modelMatrix * p;
+      vP = w.xyz; vN = normalize(mat3(modelMatrix)*n);
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: COMMON + `
+    uniform sampler2D uRock;
+    varying vec3 vP, vN; varying float vF;
+
+    /* triplanar: returns height and crack, bends the normal */
+    vec2 stone(vec3 p, vec3 w, float s, float power, inout vec3 bend){
+      vec4 x = texture2D(uRock, p.zy*s);
+      vec4 y = texture2D(uRock, p.xz*s + .37);
+      vec4 z = texture2D(uRock, p.xy*s + .71);
+      vec2 a = x.rg*2.-1., b = y.rg*2.-1., c = z.rg*2.-1.;
+      bend += (vec3(0.,a.y,a.x)*w.x + vec3(b.x,0.,b.y)*w.y + vec3(c.x,c.y,0.)*w.z) * power;
+      return x.ba*w.x + y.ba*w.y + z.ba*w.z;
+    }
+    void main(){
+      vec3 v = normalize(cameraPosition - vP);
+      vec3 face = normalize(cross(dFdx(vP), dFdy(vP)));
+      if(dot(face,v) < 0.) face = -face;
+      vec3 n = normalize(mix(normalize(vN), face, .38*(1.-vF)));
+      vec3 w = pow(abs(n), vec3(5.)); w /= w.x+w.y+w.z;
+      vec3 bend = vec3(0.);
+      vec2 large = stone(vP, w, .043, mix(1.05,.25,vF), bend);
+      vec2 fine  = stone(vP, w, mix(.19,.27,vF), mix(.6,.75,vF), bend);
+      n = normalize(n + bend);
+
+      float tone = vn(vP*.06), seam = vn(vP*.19 + 9.);
+      vec3 rock = mix(vec3(.030,.034,.058), vec3(.115,.105,.150), large.x*.65 + fine.x*.35);
+      rock = mix(rock, rock*vec3(1.35,1.05,.85), smoothstep(.55,.8,tone));
+      rock = mix(rock, rock*vec3(.6,.75,1.05), smoothstep(.5,.75,seam));
+      vec3 silt = mix(vec3(.035,.027,.032), vec3(.115,.088,.090), fine.x);
+      vec3 base = mix(rock, silt, vF);
+      float cavity = mix(.28,1.,large.y) * mix(.6,1.,fine.y);
+      cavity = mix(cavity, mix(.7,1.,fine.y), vF);
+
+      float wet = smoothstep(.48,.72, vn(vP*.11+3.));
+      float rough = clamp(mix(.72,.22,wet) + (fine.x-.5)*.25, .14, .9);
+      base *= mix(1.,.62,wet);
+
+      vec3 diff, spec;
+      lights(vP, n, v, rough, diff, spec);
+      float c = chamberAt(vP.z);
+      vec3 amb = mix(vec3(.11,.07,.17), vec3(.26,.40,.78), n.y*.5+.5) * (.75 + c*.8);
+      float key = max(dot(n, normalize(vec3(.35,.75,.55))),0.);
+      amb += vec3(.48,.30,.70) * key * c * .55;
+
+      float F = .04 + .96*pow(1.-max(dot(n,v),0.),5.);
+      vec3 col = base*(amb + diff*2.4)*cavity;
+      col += spec*(.05 + wet*.12)*cavity;
+      col += envColour(reflect(-v,n), vP) * F * wet * .22 * cavity;
+      gl_FragColor = finish(applyHaze(col, vP));
+    }`
+});
+
+/* ---------- glassy crystal ---------- */
+const crystalMat = new THREE.ShaderMaterial({
+  uniforms: U,
+  vertexShader: `
+    attribute float aEdge;
+    attribute vec4 aTint;
+    varying vec3 vP, vN, vL, vS, vA; varying vec4 vT; varying float vE;
+    void main(){
+      mat3 m = mat3(instanceMatrix);
+      vec3 s = vec3(length(m[0]), length(m[1]), length(m[2]));
+      vec4 w = modelMatrix * instanceMatrix * vec4(position,1.);
+      vP = w.xyz;
+      vN = normalize(m * (normal / (s*s)));
+      vA = m[1] / s.y;
+      vL = position; vS = s; vT = aTint; vE = aEdge;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: COMMON + `
+    uniform sampler2D uRock;
+    varying vec3 vP, vN, vL, vS, vA; varying vec4 vT; varying float vE;
+    void main(){
+      vec3 tint = vT.rgb;
+      vec3 q = vL*vS + vT.a*37.;
+      vec3 n = normalize(vN);
+      /* growth lines across the faces and faint surface etching */
+      float ridges = vn(vec3(q.y*2.6, q.x*.15, q.z*.15)) - .5;
+      vec4 etch = texture2D(uRock, vec2(q.x+q.z, q.y*.35)*.09);
+      n = normalize(n + vA*ridges*.07 + cross(vA,n)*(etch.r-.5)*.07);
+
+      vec3 v = normalize(cameraPosition - vP);
+      float nv = clamp(dot(n,v),0.,1.);
+      vec3 rd = refract(-v, n, .66);
+      float size = min(vS.x, 4.5);
+
+      /* light passing through, absorbed more by thicker paths */
+      float path = size*(.7 + 1.6*(1.-nv));
+      vec3 absorb = exp(-(vec3(1.05)-tint)*path*.24);
+      vec3 through = envColour(normalize(rd + vec3(0.,.25,0.)), vP);
+      vec3 body = (through*.85 + vec3(.10,.12,.22)) * absorb + tint*.07;
+
+      /* fracture veils at several depths, which shift as you move */
+      float veil = 0.;
+      for(int i=0;i<4;i++){
+        float fi = float(i);
+        vec3 s = vP + rd*size*(.25 + fi*.45);
+        float sheet = vn(s*.42 + vec3(s.y*.35, 0., s.x*.2) + vT.a*19.);
+        veil += (1.-smoothstep(.0,.035,abs(sheet-.62))) * (1.-fi*.2);
+      }
+      body += mix(tint, vec3(1.,.94,1.), .6) * veil * .11;
+      float heart = vn((vP + rd*size)*.16 + 5.);
+      body += tint * smoothstep(.45,.85,heart) * .35;
+
+      float key = max(dot(n, normalize(vec3(.35,.75,.55))),0.);
+      float side = max(dot(n, normalize(vec3(-.8,.15,-.3))),0.);
+      body *= .55 + .75*key + .35*side;
+
+      float milk = smoothstep(.34,.02, vL.y + (vn(q*.9)-.5)*.2);
+      body = mix(body, tint*.22 + vec3(.13,.11,.17), milk*.75);
+
+      float F = .045 + .955*pow(1.-nv,5.);
+      vec3 col = mix(body, envColour(reflect(-v,n), vP)*1.15, clamp(F + .08, 0., 1.));
+
+      float rough = .13 + etch.b*.12 + milk*.3;
+      vec3 diff, spec;
+      lights(vP, n, v, rough, diff, spec);
+      col += tint*diff*.3 + spec*.16;
+      col += mix(tint, vec3(.82,.9,1.), .65) * vE * (.08 + .3*key + .25*pow(1.-nv,2.));
+      gl_FragColor = finish(applyHaze(col, vP));
+    }`
+});
+
+/* ---------- 2.5D water ---------- */
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false,
+  vertexShader: `
+    uniform float uTime;
+    attribute float aDepth;
+    varying vec3 vP; varying float vD;
+    void main(){
+      vec3 p = position;
+      p.y += (sin(p.x*.9+uTime*1.2) + sin(p.z*1.1-uTime*.9))*.025;
+      vP = p; vD = aDepth;
+      gl_Position = projectionMatrix * viewMatrix * vec4(p,1.);
+    }`,
+  fragmentShader: COMMON + `
+    varying vec3 vP; varying float vD;
+    float wave(vec2 p){
+      float w = vn(vec3(p*.8 + uTime*.18, 1.))*.6 + vn(vec3(p*2.4 - uTime*.35, 2.))*.25;
+      vec2 cell = floor(p/6.), f = fract(p/6.) - .5;
+      float r = length(f - (vec2(h3(vec3(cell,3.)), h3(vec3(cell,5.)))-.5)*.5)*6.;
+      float t = fract(uTime*.45 + h3(vec3(cell,7.)));
+      return w + sin((r - t*2.4)*14.) * exp(-pow((r - t*2.4)*3.,2.)) * (1.-t) * .12;
+    }
+    void main(){
+      if(vD < 0.) discard;
+      vec2 p = vP.xz; float e = .1, h = wave(p);
+      vec3 n = normalize(vec3(-(wave(p+vec2(e,0))-h)/e*.15, 1., -(wave(p+vec2(0,e))-h)/e*.15));
+      vec3 v = normalize(cameraPosition - vP);
+      float F = .03 + .97*pow(1.-max(dot(n,v),0.),5.);
+      vec3 refl = envColour(reflect(-v,n), vP);
+      vec3 deep = mix(vec3(.030,.075,.14), vec3(.004,.010,.032), clamp(vD*.6,0.,1.));
+      vec3 diff, spec;
+      lights(vP, n, v, .12, diff, spec);
+      vec3 col = mix(deep + diff*.02, refl, F) + spec*.25;
+      vec4 o = finish(applyHaze(col, vP));
+      o.a = clamp(.4 + vD*.55 + F, 0., .96) * smoothstep(0.,.12,vD);
+      gl_FragColor = o;
+    }`
+});
+
+/* ---------- water curtains ---------- */
+const fallMat = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `
+    varying vec3 vP; varying vec2 vU;
+    void main(){
+      vU = uv;
+      vec4 w = modelMatrix * vec4(position,1.);
+      vP = w.xyz;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: COMMON + `
+    varying vec3 vP; varying vec2 vU;
+    void main(){
+      float s = vn(vec3(vU.x*22., vP.y*.35 + uTime*5., 1.))*.65 + vn(vec3(vU.x*60., vP.y*.9 + uTime*8., 4.))*.35;
+      float a = smoothstep(.4,.88,s) * sin(vU.x*3.14159) * .45;
+      vec4 o = finish(applyHaze(vec3(.22,.5,.85)*(.3+s), vP));
+      o.a = a;
+      gl_FragColor = o;
+    }`
+});
+
+/* =====================================================================
+   3. GEOMETRY
+   ===================================================================== */
+/* hexagonal prism with real bevelled edges and flat facets */
+function crystalGeometry(shoulder, chisel, radiiList) {
+  const pos = [], edge = [];
+  const ring = y => {
+    const hex = radiiList.map((r, i) => {
+      const a = i / 6 * Math.PI * 2;
+      return new THREE.Vector3(Math.cos(a) * r, y + Math.sin(i * 2.3) * 0.012 * (y > 0), Math.sin(a) * r);
+    });
+    const out = [];
+    hex.forEach((p, i) => {
+      out.push(p.clone().lerp(hex[(i + 5) % 6], 0.075));
+      out.push(p.clone().lerp(hex[(i + 1) % 6], 0.075));
+    });
+    return out;
+  };
+  const low = ring(0), high = ring(shoulder);
+  const centre = new THREE.Vector3(0, 0.5, 0);
+
+  function tri(a, b, c, bevel) {
+    const n = b.clone().sub(a).cross(c.clone().sub(a));
+    const out = a.clone().add(b).add(c).divideScalar(3).sub(centre);
+    if (n.dot(out) < 0) [b, c] = [c, b];
+    pos.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    edge.push(bevel, bevel, bevel);
+  }
+  const ridgeA = new THREE.Vector3(0.38, 1, 0), ridgeB = new THREE.Vector3(-0.38, 0.965, 0);
+  const apex = new THREE.Vector3(0.16, 1, 0.07);
+  for (let i = 0; i < 12; i++) {
+    const j = (i + 1) % 12;
+    const bevel = i % 2 === 0 ? 1 : 0;
+    tri(low[i], low[j], high[j], bevel);
+    tri(low[i], high[j], high[i], bevel);
+    tri(new THREE.Vector3(0, 0, 0), low[i], low[j], 0);
+    if (chisel) {
+      const ei = high[i].x >= 0 ? ridgeA : ridgeB, ej = high[j].x >= 0 ? ridgeA : ridgeB;
+      tri(high[i], high[j], ej, bevel);
+      if (ei !== ej) tri(high[i], ej, ei, bevel);
+    } else {
+      tri(high[i], high[j], apex, bevel);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aEdge', new THREE.Float32BufferAttribute(edge, 1));
+  g.computeVertexNormals();
+  return g;
+}
+const CRYSTAL_GEO = [
+  crystalGeometry(0.88, false, [1.05, 0.95, 1.0, 1.1, 0.9, 1.0]),
+  crystalGeometry(0.90, true,  [1.1, 0.92, 0.96, 1.08, 0.94, 0.98]),
+  crystalGeometry(0.72, false, [1.0, 0.88, 1.08, 0.94, 1.04, 0.9])
+];
+
+const boulderGeo = (() => {
+  const g = new THREE.IcosahedronGeometry(1, 1);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const v = new THREE.Vector3().fromBufferAttribute(p, i);
+    v.multiplyScalar(0.65 + C.noise(v.x * 2.3 + 5, v.y * 2.3, v.z * 2.3) * 0.7);
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.computeVertexNormals();
+  return g;
+})();
+
+/* =====================================================================
+   4. POPULATION  (one 360 m sector at a time, no overlaps)
+   ===================================================================== */
+const PALETTE = [
+  [0.48, 0.20, 0.90], [0.62, 0.30, 0.90], [0.24, 0.32, 0.95],
+  [0.14, 0.58, 0.92], [0.80, 0.36, 0.76], [0.42, 0.32, 0.98]
+];
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const UP = V(0, 1, 0);
+
+function segDist(p1, q1, p2, q2) {
+  const d1 = q1.clone().sub(p1), d2 = q2.clone().sub(p2), r = p1.clone().sub(p2);
+  const a = d1.dot(d1), e = d2.dot(d2), f = d2.dot(r), c = d1.dot(r), b = d1.dot(d2);
+  const den = a * e - b * b;
+  let s = den > 1e-6 ? C.clamp((b * f - c * e) / den, 0, 1) : 0;
+  let t = (b * s + f) / (e || 1);
+  if (t < 0) { t = 0; s = C.clamp(-c / (a || 1), 0, 1); }
+  else if (t > 1) { t = 1; s = C.clamp((b - c) / (a || 1), 0, 1); }
+  return p1.clone().addScaledVector(d1, s).distanceTo(p2.clone().addScaledVector(d2, t));
+}
+
+function cast(from, dir) {
+  const p = from.clone();
+  for (let i = 0; i < 130; i++) {
+    p.addScaledVector(dir, 1.1);
+    if (C.field(p.x, p.y, p.z) > 0) return p;
+  }
+  return null;
+}
+
+const sectors = new Map();
+function buildSector(s) {
+  const R = rng(90211 + s * 7919);
+  const rand = (a, b) => a + R() * (b - a);
+  const z0 = s * PERIOD;
+  const chunks = new Map(), caps = [], lamps = [], falls = [];
+  const bucket = z => {
+    const k = Math.floor(z / CHUNK);
+    if (!chunks.has(k)) chunks.set(k, { crystals: [[], [], []], rocks: [] });
+    return chunks.get(k);
+  };
+
+  function free(a, b, r) {
+    for (const c of caps) {
+      const reach = r + c.r;
+      if (Math.min(a.z, b.z) - reach > c.z1 || Math.max(a.z, b.z) + reach < c.z0) continue;
+      if (segDist(a, b, c.a, c.b) < reach) return false;
+    }
+    return true;
+  }
+  function blocks(a, b, r) {
+    const n = Math.ceil(a.distanceTo(b) / 1.2) + 1;
+    for (let i = 0; i <= n; i++) {
+      const p = a.clone().lerp(b, i / n);
+      for (let br = 0; br < 2; br++) {
+        if (p.y - r > C.branch(p.z, br).y + 9) continue;
+        if (Math.abs(p.x - C.laneX(p.z, br)) < C.laneHalf(p.z) + r) return true;
+      }
+    }
+    return false;
+  }
+  function reserve(a, b, r) {
+    caps.push({ a, b, r, z0: Math.min(a.z, b.z) - r, z1: Math.max(a.z, b.z) + r });
+  }
+  function colour() {
+    const c = PALETTE[Math.floor(R() * PALETTE.length)];
+    return [c[0], c[1], c[2], R()];
+  }
+  function crystal(base, dir, r, len, type, tint) {
+    const end = base.clone().addScaledVector(dir, len);
+    if (Math.min(base.z, end.z) < z0 + 1 || Math.max(base.z, end.z) > z0 + PERIOD - 1) return false;
+    if (!free(base, end, r * 1.08) || blocks(base, end, r)) return false;
+    reserve(base, end, r * 1.08);
+    const q = new THREE.Quaternion().setFromUnitVectors(UP, dir);
+    q.multiply(new THREE.Quaternion().setFromAxisAngle(UP, R() * Math.PI * 2));
+    const m = new THREE.Matrix4().compose(base, q, V(r, len, r * rand(0.68, 0.95)));
+    bucket((base.z + end.z) / 2).crystals[type].push({ m, tint });
+    return true;
+  }
+  function centreAt(z, br) {
+    const b = C.branch(z, br);
+    return V(b.x, b.y + C.radii(z).ry * 0.35, z);
+  }
+
+  /* --- giant crossing beams in the grand hall --- */
+  let giants = 0;
+  for (let i = 0; i < 900 && giants < 54; i++) {
+    const za = z0 + rand(205, 328), zb = za + rand(-22, 22);
+    const angle = rand(0, Math.PI * 2), other = angle + Math.PI + rand(-1.0, 1.0);
+    const a = cast(centreAt(za, 0), V(Math.cos(angle), Math.sin(angle), 0));
+    const b = cast(centreAt(zb, 0), V(Math.cos(other), Math.sin(other), 0));
+    if (!a || !b) continue;
+    const dir = b.clone().sub(a);
+    const dist = dir.length();
+    dir.normalize();
+    let len = dist * rand(0.65, 1.06);
+    const r = C.clamp(len / rand(13, 18), 2.2, 5.8);
+    len = Math.min(len, r * 18);
+    if (len < 24) continue;
+    const tint = colour();
+    const base = a.clone().addScaledVector(dir, -r * 1.2);
+    if (crystal(base, dir, r, len + r, R() < 0.6 ? 1 : 0, tint)) {
+      giants++;
+      if (giants % 3 === 0) {
+        lamps.push({ p: base.clone().addScaledVector(dir, len * 0.5), c: tint, range: 62, power: 0.8 });
+      }
+    }
+  }
+
+  /* --- thick columns growing from the hall floor --- */
+  for (let i = 0, n = 0; i < 400 && n < 20; i++) {
+    const z = z0 + rand(205, 328);
+    const x = C.branch(z, 0).x + (R() < 0.5 ? -1 : 1) * rand(18, 52);
+    const dir = V(rand(-0.6, 0.6), 1, rand(-0.5, 0.5)).normalize();
+    const r = rand(2, 4.2);
+    const base = V(x, C.floorH(x, z) - r, z);
+    const tint = colour();
+    if (crystal(base, dir, r, r * rand(7, 11), R() < 0.5 ? 0 : 1, tint)) {
+      n++;
+      if (n % 2) lamps.push({ p: base.clone().add(V(0, 8, -r - 3)), c: tint, range: 40, power: 0.85 });
+    }
+  }
+
+  /* --- gates beside the lane in the passages --- */
+  for (let l = 10; l < PERIOD - 8; l += 24) {
+    const z = z0 + l + rand(-3, 3);
+    if (C.chamber(z) > 0.6) continue;
+    for (let br = 0; br < 2; br++) {
+      for (const side of [-1, 1]) {
+        const r = rand(1.4, 2.6);
+        const x = C.laneX(z, br) + side * (C.laneHalf(z) + r + rand(1, 4));
+        const dir = V(side * rand(0.15, 0.65), 1, rand(-0.35, 0.35)).normalize();
+        const tint = colour();
+        const base = V(x, C.floorH(x, z) - r, z);
+        if (crystal(base, dir, r, r * rand(5.5, 8.5), 2, tint)) {
+          lamps.push({ p: base.clone().add(V(-side * 4, 5, 0)), c: tint, range: 30, power: 0.9 });
+        }
+      }
+    }
+  }
+
+  /* --- clusters on walls and floor --- */
+  function cluster(base, axis, r, count) {
+    const tint = colour();
+    if (!crystal(base, axis, r, r * rand(4.5, 6.5), 2, tint)) return false;
+    const side = V(1, 0, 0).cross(axis);
+    if (side.lengthSq() < 0.01) side.set(0, 0, 1);
+    side.normalize();
+    for (let i = 0; i < count; i++) {
+      const out = side.clone().applyAxisAngle(axis, i / count * Math.PI * 2 + R());
+      const cr = r * rand(0.32, 0.65);
+      const at = base.clone().addScaledVector(out, r + cr * 1.3);
+      const dir = axis.clone().addScaledVector(out, rand(0.35, 0.9)).normalize();
+      crystal(at, dir, cr, cr * rand(4, 6.5), 2, tint);
+    }
+    return tint;
+  }
+  for (let i = 0, n = 0; i < 600 && n < 85; i++) {
+    const z = z0 + rand(5, PERIOD - 5), br = R() < 0.5 ? 0 : 1;
+    const c = centreAt(z, br);
+    const angle = rand(-0.5, Math.PI + 0.5);
+    const hit = cast(c, V(Math.cos(angle), Math.sin(angle), 0));
+    if (!hit) continue;
+    const axis = c.clone().sub(hit).normalize().add(V(rand(-0.4, 0.4), rand(0, 0.5), rand(-0.6, 0.6))).normalize();
+    const r = rand(0.7, 2.2);
+    const base = hit.clone().addScaledVector(axis, -r * 0.5);
+    const tint = cluster(base, axis, r, 5);
+    if (tint) {
+      n++;
+      if (n % 2) lamps.push({ p: base.clone().addScaledVector(axis, r * 6), c: tint, range: 28, power: 0.8 });
+    }
+  }
+  for (let i = 0, n = 0; i < 700 && n < 130; i++) {
+    const z = z0 + rand(4, PERIOD - 4), br = R() < 0.5 ? 0 : 1;
+    const x = C.laneX(z, br) + (R() < 0.5 ? -1 : 1) * (C.laneHalf(z) + rand(1.5, 20));
+    const r = rand(0.25, 0.75);
+    const axis = V(rand(-0.4, 0.4), 1, rand(-0.4, 0.4)).normalize();
+    if (cluster(V(x, C.floorH(x, z) - r * 0.6, z), axis, r, 4)) n++;
+  }
+
+  /* --- hanging crystals --- */
+  for (let i = 0, n = 0; i < 500 && n < 100; i++) {
+    const z = z0 + rand(5, PERIOD - 5), br = R() < 0.5 ? 0 : 1;
+    const from = centreAt(z, br);
+    from.x += rand(-22, 22) * (1 + C.chamber(z));
+    if (C.field(from.x, from.y, from.z) > 0) continue;
+    const hit = cast(from, UP);
+    if (!hit) continue;
+    const r = rand(0.45, 1.7);
+    const dir = V(rand(-0.3, 0.3), -1, rand(-0.3, 0.3)).normalize();
+    if (crystal(hit.addScaledVector(dir, -r), dir, r, r * rand(4.5, 7), 2, colour())) n++;
+  }
+
+  /* --- rubble and flat slab rocks --- */
+  for (let i = 0, n = 0; i < 3200 && n < 1400; i++) {
+    const z = z0 + rand(2, PERIOD - 2), br = R() < 0.5 ? 0 : 1;
+    const x = C.laneX(z, br) + (R() < 0.5 ? -1 : 1) * (C.laneHalf(z) + rand(0.3, 34));
+    const slab = R() < 0.14;
+    const size = slab ? rand(1, 3) : 0.22 + R() * R() * R() * 3.2;
+    const y = C.floorH(x, z);
+    if (C.field(x, y + 1.8, z) > 0) continue;
+    const p = V(x, y - size * 0.1, z);
+    const end = p.clone().add(V(0, 0.01, 0));
+    if (!free(p, end, size * 0.95) || blocks(p, end, size)) continue;
+    reserve(p, end, size * 0.95);
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(slab ? rand(-0.1, 0.1) : R() * 6, R() * 6, slab ? rand(-0.1, 0.1) : R() * 6));
+    const scale = slab ? V(size, size * 0.24, size * rand(0.7, 1)) : V(size, size * rand(0.6, 1.2), size);
+    bucket(z).rocks.push(new THREE.Matrix4().compose(p, q, scale));
+    n++;
+  }
+
+  /* --- water curtains --- */
+  for (let i = 0, n = 0; i < 80 && n < 7; i++) {
+    const z = z0 + rand(160, 340);
+    const x = C.branch(z, 0).x + (R() < 0.5 ? -1 : 1) * rand(20, C.radii(z).rx - 4);
+    const y = C.floorH(x, z);
+    const from = V(x, y + 4, z);
+    if (C.field(x, from.y, z) > 0) continue;
+    const top = cast(from, UP);
+    if (!top) continue;
+    const a = V(x, y - 0.4, z), w = rand(1, 3.2);
+    if (!free(a, top, w * 0.5)) continue;
+    reserve(a, top, w * 0.5);
+    falls.push({ x, z, w, y0: y - 0.4, y1: top.y, k: Math.floor(z / CHUNK) });
+    n++;
+  }
+
+  /* --- broad backlights that make the hall glow --- */
+  for (let i = 0; i < 10; i++) {
+    const z = z0 + 205 + i * 13;
+    const side = i % 2 ? 1 : -1;
+    lamps.push({
+      p: V(C.branch(z, 0).x + side * 30, C.pathY(z) + rand(10, 42), z),
+      c: PALETTE[i % PALETTE.length], range: 85, power: 0.95
+    });
+  }
+  return { chunks, lamps, falls };
+}
+function sector(s) {
+  if (!sectors.has(s)) sectors.set(s, buildSector(s));
+  return sectors.get(s);
+}
+
+/* =====================================================================
+   5. CHUNK STREAMING
+   ===================================================================== */
+const workerSource = CaveLib.toString() + `
+const C = CaveLib();
+onmessage = e => {
+  const r = C.buildChunk(e.data);
+  postMessage(r, [r.pos.buffer, r.nor.buffer, r.flo.buffer, r.index.buffer]);
+};`;
+const workerURL = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
+const workerCount = C.clamp((navigator.hardwareConcurrency || 4) - 1, 2, 5);
+const workers = Array.from({ length: workerCount }, () => {
+  const w = new Worker(workerURL);
+  w.busy = false;
+  w.onmessage = e => { w.busy = false; receive(e.data); };
+  return w;
+});
+
+const live = new Map();
+
+function waterMesh(k) {
+  const pos = [], depth = [], index = [];
+  const NX = 64, NZ = 36;
+  for (let br = 0; br < 2; br++) {
+    const start = pos.length / 3;
+    for (let j = 0; j <= NZ; j++) {
+      const z = (k + j / NZ) * CHUNK;
+      const mid = C.pathX(z);
+      const rx = C.radii(z).rx + 6;
+      const a = C.branch(z, br).x;
+      const lo = br === 0 ? a - rx : Math.max(mid, a - rx);
+      const hi = br === 0 ? Math.min(mid, a + rx) : a + rx;
+      for (let i = 0; i <= NX; i++) {
+        const x = C.mix(lo, hi, i / NX);
+        const y = C.road(x, z) - 0.45;
+        pos.push(x, y, z);
+        depth.push(y - C.floorH(x, z));
+      }
+    }
+    for (let j = 0; j < NZ; j++)
+      for (let i = 0; i < NX; i++) {
+        const a = start + j * (NX + 1) + i, b = a + NX + 1;
+        index.push(a, b, a + 1, a + 1, b, b + 1);
+      }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aDepth', new THREE.Float32BufferAttribute(depth, 1));
+  g.setIndex(index);
+  return new THREE.Mesh(g, waterMat);
+}
+
+function decorate(k, group) {
+  const sec = sector(Math.floor(k * CHUNK / PERIOD));
+  const data = sec.chunks.get(k);
+  if (data) {
+    data.crystals.forEach((list, type) => {
+      if (!list.length) return;
+      const geo = CRYSTAL_GEO[type].clone();
+      const tint = new Float32Array(list.length * 4);
+      list.forEach((c, i) => tint.set(c.tint, i * 4));
+      geo.setAttribute('aTint', new THREE.InstancedBufferAttribute(tint, 4));
+      const mesh = new THREE.InstancedMesh(geo, crystalMat, list.length);
+      list.forEach((c, i) => mesh.setMatrixAt(i, c.m));
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    });
+    if (data.rocks.length) {
+      const mesh = new THREE.InstancedMesh(boulderGeo.clone(), rockMat, data.rocks.length);
+      data.rocks.forEach((m, i) => mesh.setMatrixAt(i, m));
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    }
+  }
+  for (const f of sec.falls) {
+    if (f.k !== k) continue;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(f.w, f.y1 - f.y0), fallMat);
+    mesh.position.set(f.x, (f.y0 + f.y1) / 2, f.z);
+    group.add(mesh);
+  }
+  group.add(waterMesh(k));
+}
+
+function receive(d) {
+  const slot = live.get(d.k);
+  if (!slot || slot.ready) return;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(d.pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(d.nor, 3));
+  g.setAttribute('aFloor', new THREE.BufferAttribute(d.flo, 1));
+  g.setIndex(new THREE.BufferAttribute(d.index, 1));
+  g.computeBoundingSphere();
+  slot.group.add(new THREE.Mesh(g, rockMat));
+  decorate(d.k, slot.group);
+  slot.ready = true;
+}
+
+function stream() {
+  const here = Math.floor(camera.position.z / CHUNK);
+  const wanted = [0, 1, 2, -1, 3, 4, 5, -2, 6, 7].map(o => here + o);
+  for (const [k, slot] of live) {
+    if (wanted.includes(k)) continue;
+    scene.remove(slot.group);
+    slot.group.traverse(o => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.isInstancedMesh) o.dispose();
+    });
+    live.delete(k);
+  }
+  for (const k of wanted) {
+    if (live.has(k)) continue;
+    const w = workers.find(w => !w.busy);
+    if (!w) break;
+    const group = new THREE.Group();
+    scene.add(group);
+    live.set(k, { group, ready: false });
+    w.busy = true;
+    w.postMessage(k);
+  }
+}
+
+function updateLights() {
+  const focus = camera.position.clone().addScaledVector(U.uFwd.value, 40);
+  const s = Math.floor(camera.position.z / PERIOD);
+  const all = [...sector(s).lamps];
+  const l = C.local(camera.position.z);
+  if (l > 250) all.push(...sector(s + 1).lamps);
+  if (l < 90) all.push(...sector(s - 1).lamps);
+  all.sort((a, b) => a.p.distanceToSquared(focus) - b.p.distanceToSquared(focus));
+  for (let i = 0; i < NL; i++) {
+    const a = all[i];
+    if (!a) { U.uLC.value[i].set(0, 0, 0); continue; }
+    U.uLP.value[i].set(a.p.x, a.p.y, a.p.z, a.range);
+    U.uLC.value[i].set(a.c[0], a.c[1], a.c[2]).multiplyScalar(a.power);
+  }
+}
+
+/* ---------- floating dust ---------- */
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(900 * 3);
+for (let i = 0; i < dustPos.length; i++) dustPos[i] = Math.random() * 60;
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dust = new THREE.Points(dustGeo, new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false,
+  vertexShader: `
+    uniform float uTime;
+    varying float vA;
+    void main(){
+      vec3 p = position + vec3(sin(uTime*.1+position.z), uTime*.12, cos(uTime*.08+position.x));
+      p = mod(p - cameraPosition, 60.) - 30. + cameraPosition;
+      vec4 m = viewMatrix * vec4(p,1.);
+      vA = clamp(1. - length(m.xyz)/30., 0., 1.);
+      gl_PointSize = clamp(30./-m.z, 1., 3.);
+      gl_Position = projectionMatrix * m;
+    }`,
+  fragmentShader: `
+    varying float vA;
+    void main(){
+      float d = length(gl_PointCoord-.5);
+      if(d>.5) discard;
+      gl_FragColor = vec4(.65,.7,1., vA*.35);
+    }`
+}));
+dust.frustumCulled = false;
+scene.add(dust);
+
+/* ---------- lane guide ---------- */
+const guide = new THREE.Group();
+guide.visible = false;
+const guideLines = [0, 1].map(() => {
+  const line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x55ffcc }));
+  line.frustumCulled = false;
+  guide.add(line);
+  return line;
+});
+scene.add(guide);
+function updateGuide() {
+  if (!guide.visible) return;
+  guideLines.forEach((line, br) => {
+    const pts = [];
+    for (let i = -10; i < 150; i++) {
+      const z = camera.position.z + i * 1.5;
+      pts.push(V(C.laneX(z, br), C.branch(z, br).y + 0.6, z));
+    }
+    line.geometry.setFromPoints(pts);
+  });
+}
+
+/* =====================================================================
+   6. CONTROLS
+   ===================================================================== */
+const keys = {};
+let yaw = Math.PI, pitch = 0.08, speed = 20, drive = false, driveBranch = 0, collide = true, looking = false;
+
+function place(z) {
+  camera.position.set(C.laneX(z, driveBranch), C.branch(z, driveBranch).y + 5, z);
+  yaw = Math.PI; pitch = 0.12;
+}
+place(160);
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyF') drive = !drive;
+  if (e.code === 'Digit1') driveBranch = 0;
+  if (e.code === 'Digit2') driveBranch = 1;
+  if (e.code === 'KeyC') collide = !collide;
+  if (e.code === 'KeyH') U.uLamp.value = 1 - U.uLamp.value;
+  if (e.code === 'KeyT') guide.visible = !guide.visible;
+  if (e.code === 'KeyG') rockMat.wireframe = crystalMat.wireframe = !rockMat.wireframe;
+  if (e.code === 'KeyR') { drive = false; place(160); }
+  if (e.code === 'KeyJ') {
+    let z = Math.floor(camera.position.z / PERIOD) * PERIOD + 160;
+    if (z <= camera.position.z + 5) z += PERIOD;
+    place(z);
+  }
+  if (e.code === 'KeyP') {
+    const a = document.createElement('a');
+    a.download = 'crystal_cave.png';
+    a.href = renderer.domElement.toDataURL('image/png');
+    a.click();
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; looking = false; });
+renderer.domElement.addEventListener('mousedown', () => looking = true);
+addEventListener('mouseup', () => looking = false);
+addEventListener('mousemove', e => {
+  if (!looking) return;
+  yaw -= e.movementX * 0.0025;
+  pitch = C.clamp(pitch - e.movementY * 0.0025, -1.45, 1.45);
+});
+addEventListener('wheel', e => speed = C.clamp(speed * (e.deltaY > 0 ? 0.87 : 1.15), 3, 100));
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function move(dt) {
+  camera.rotation.set(pitch, yaw, 0);
+  camera.getWorldDirection(U.uFwd.value);
+  const fwd = U.uFwd.value;
+  const right = V(1, 0, 0).applyQuaternion(camera.quaternion);
+  const p = camera.position;
+  if (drive) {
+    const z = p.z + speed * 1.4 * dt;
+    p.set(C.laneX(z, driveBranch), C.branch(z, driveBranch).y + 3.5, z);
+    return;
+  }
+  const m = V(0, 0, 0);
+  if (keys.KeyW) m.add(fwd);
+  if (keys.KeyS) m.sub(fwd);
+  if (keys.KeyD) m.add(right);
+  if (keys.KeyA) m.sub(right);
+  if (keys.KeyE) m.y += 1;
+  if (keys.KeyQ) m.y -= 1;
+  if (!m.lengthSq()) return;
+  m.normalize().multiplyScalar(speed * (keys.ShiftLeft ? 3 : 1) * dt);
+  for (const axis of ['x', 'y', 'z']) {
+    const old = p[axis];
+    p[axis] += m[axis];
+    if (collide && C.field(p.x, p.y, p.z) > -0.8) p[axis] = old;
+  }
+}
+
+/* =====================================================================
+   7. HUD, MINIMAP, LOOP
+   ===================================================================== */
+const hud = document.getElementById('hud');
+const map = document.getElementById('map').getContext('2d');
+const loading = document.getElementById('load');
+
+function drawMap() {
+  map.clearRect(0, 0, 160, 240);
+  const cz = camera.position.z, cx = C.pathX(cz), k = 0.75;
+  for (let i = 0; i < 240; i += 3) {
+    const z = cz + (180 - i) * 1.4;
+    const { rx } = C.radii(z);
+    map.fillStyle = C.chamber(z) > 0.5 ? '#6d3fb8' : '#27346e';
+    for (let br = 0; br < 2; br++) {
+      const x = 80 - (C.branch(z, br).x - cx) * k;
+      map.fillRect(x - rx * k, i, rx * 2 * k, 3);
+    }
+    map.fillStyle = '#7fffd4';
+    for (let br = 0; br < 2; br++) map.fillRect(80 - (C.laneX(z, br) - cx) * k, i, 2, 2);
+  }
+  map.fillStyle = '#fff';
+  map.beginPath();
+  map.arc(80 - (camera.position.x - cx) * k, 180, 4, 0, 7);
+  map.fill();
+}
+
+const clock = new THREE.Clock();
+let frames = 0, fpsTime = 0, fps = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  U.uTime.value += dt;
+  move(dt);
+  stream();
+  updateLights();
+  frames++;
+  fpsTime += dt;
+  if (fpsTime > 0.5) {
+    fps = Math.round(frames / fpsTime);
+    frames = 0;
+    fpsTime = 0;
+    drawMap();
+    updateGuide();
+    hud.innerHTML =
+      `<b>GRAND CRYSTAL HALLS</b><br>Hold mouse: look &nbsp; WASD: move &nbsp; Q/E: down/up<br>` +
+      `Shift: boost &nbsp; Wheel: speed &nbsp; J: next hall &nbsp; R: reset<br>` +
+      `F: drive preview (1/2 branch) &nbsp; T: lane &nbsp; C: collision<br>` +
+      `H: lamp &nbsp; G: wireframe &nbsp; P: screenshot<br>` +
+      `${fps} FPS &nbsp; ${Math.round(camera.position.z)} m &nbsp; ${drive ? 'DRIVING' : 'FREE CAMERA'}`;
+  }
+  const here = Math.floor(camera.position.z / CHUNK);
+  if (loading.style.display !== 'none' && [0, 1, 2, 3].every(o => live.get(here + o)?.ready)) {
+    loading.style.display = 'none';
+  }
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+</body>
+</html>

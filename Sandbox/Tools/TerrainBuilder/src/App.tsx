@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { defaultErosion, defaultMountain, type ErosionParams } from "./erosion/types";
+import { ErosionPanel } from "./ui/ErosionPanel";
 import { TerrainEngine, type EngineStats, type Tool } from "./gl/engine";
 import { defaultScene } from "./terrain/defaults";
 import { defaultCave, DEMO_ORDER, DEMOS, makeObject, TOOLS } from "./terrain/demos";
@@ -10,21 +12,22 @@ import { SplinePanel } from "./ui/SplinePanel";
 import { WaterPanel } from "./ui/WaterPanel";
 import { cn } from "./utils/cn";
 
-type Tab = "terrain" | "rocks" | "splines" | "tools" | "shape" | "water" | "look";
-type CaveId = Exclude<DemoId, "canyon">;
+type Tab = "erosion" | "terrain" | "rocks" | "splines" | "tools" | "shape" | "water" | "look";
+type CaveId = Exclude<DemoId, "canyon" | "mountain">;
 
-const CANYON_TABS: [Tab, string][] = [["terrain", "Terrain"], ["rocks", "Rocks"], ["splines", "Splines"], ["water", "Water"], ["look", "Look"]];
-const CAVE_TABS: [Tab, string][] = [["tools", "Tools"], ["shape", "Shape"], ["water", "Water"], ["look", "Look"]];
+const MOUNTAIN_TABS: [Tab, string][] = [["erosion", "Erosion"], ["water", "Water"], ["look", "Look"]];
+const CANYON_TABS: [Tab, string][] = [["erosion", "Erode"], ["terrain", "Terrain"], ["rocks", "Rocks"], ["splines", "Splines"], ["water", "Water"], ["look", "Look"]];
+const CAVE_TABS: [Tab, string][] = [["erosion", "Erode"], ["tools", "Tools"], ["shape", "Shape"], ["water", "Water"], ["look", "Look"]];
 
-const initialStats: EngineStats = { fps: 0, progress: 0, baking: true, primitives: 0, voxels: 0, bakeMs: 0, ready: false, particles: 0 };
+const initialStats: EngineStats = { fps: 0, progress: 0, baking: true, primitives: 0, voxels: 0, bakeMs: 0, ready: false, particles: 0, stage: "", erosion: "" };
 
 // the demo and quality can be set from the URL, e.g. index.html#arches,high
 const hashParts = () => window.location.hash.slice(1).split(",");
-const initialDemo = (): DemoId => DEMO_ORDER.find((d) => hashParts().includes(d)) ?? "cavern";
+const initialDemo = (): DemoId => DEMO_ORDER.find((d) => hashParts().includes(d)) ?? "mountain";
 const initialQuality = (): Quality =>
   (["draft", "medium", "high", "ultra"] as Quality[]).find((q) => hashParts().includes(q)) ?? (window.innerWidth < 800 ? "draft" : "medium");
 
-const perDemo = <T,>(fn: (id: DemoId) => T): Record<DemoId, T> => ({ canyon: fn("canyon"), cavern: fn("cavern"), arches: fn("arches"), karst: fn("karst") });
+const perDemo = <T,>(fn: (id: DemoId) => T): Record<DemoId, T> => ({ mountain: fn("mountain"), canyon: fn("canyon"), cavern: fn("cavern"), arches: fn("arches"), karst: fn("karst") });
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -41,7 +44,7 @@ export default function App() {
   const [renderScale, setRenderScale] = useState(0.7);
   const [stats, setStats] = useState<EngineStats>(initialStats);
   const [mapImage, setMapImage] = useState<HTMLCanvasElement | null>(null);
-  const [tab, setTab] = useState<Tab>(() => (initialDemo() === "canyon" ? "terrain" : "tools"));
+  const [tab, setTab] = useState<Tab>(() => (initialDemo() === "mountain" ? "erosion" : initialDemo() === "canyon" ? "terrain" : "tools"));
   const [uiVisible, setUiVisible] = useState(true);
   const [panelOpen, setPanelOpen] = useState(() => window.innerWidth >= 800);
   const [view, setView] = useState("");
@@ -52,14 +55,27 @@ export default function App() {
   const [error, setError] = useState("");
   const [walking, setWalking] = useState(false);
 
+  const [mountain, setMountain] = useState(defaultMountain);
+  const [erosions, setErosions] = useState(() =>
+    perDemo((id): ErosionParams => {
+      if (id === "mountain") return { ...defaultErosion };
+      // canyon walls and caves get gentler rain so that their structure survives
+      if (id === "canyon") return { ...defaultErosion, droplets: 110, stream: 0.35, wallDrops: 20, erode: 0.3 };
+      return { ...defaultErosion, droplets: 80, stream: 0.2, wallDrops: id === "arches" ? 30 : 40, erode: 0.25, hardness: 0.65, wind: id === "arches" ? 0.3 : 0, layer: 1.4 };
+    }),
+  );
+  const [eroView, setEroView] = useState(0);
+  const erosion = erosions[demoId];
+  const isCave = demoId !== "canyon" && demoId !== "mountain";
+
   const demo = DEMOS[demoId];
   const look = looks[demoId];
   const water = waters[demoId];
-  const cave = demoId === "canyon" ? null : caves[demoId];
+  const cave = isCave ? caves[demoId as CaveId] : null;
 
   const setCanyon = useCallback((fn: (s: Scene) => Scene) => setCanyonState(fn), []);
   const setCave = useCallback(
-    (fn: (c: CaveScene) => CaveScene) => setCaves((all) => (demoId === "canyon" ? all : { ...all, [demoId]: fn(all[demoId]) })),
+    (fn: (c: CaveScene) => CaveScene) => setCaves((all) => (demoId === "canyon" || demoId === "mountain" ? all : { ...all, [demoId]: fn(all[demoId]) })),
     [demoId],
   );
   const setLook = useCallback(
@@ -125,13 +141,21 @@ export default function App() {
 
   /* rebake (debounced) whenever the geometry changes */
   const firstBake = useRef(true);
-  const geometry = demoId === "canyon" ? canyon : caves[demoId];
+  const geometry = demoId === "mountain" ? mountain : demoId === "canyon" ? canyon : caves[demoId];
   useEffect(() => {
     const id = window.setTimeout(
       () => {
         firstBake.current = false;
         try {
-          engineRef.current?.bake(demoId === "canyon" ? { kind: "canyon", scene: geometry as Scene } : { kind: "cave", cave: geometry as CaveScene }, quality);
+          engineRef.current?.bake(
+            demoId === "mountain"
+              ? { kind: "mountain", mountain: geometry as typeof defaultMountain }
+              : demoId === "canyon"
+                ? { kind: "canyon", scene: geometry as Scene }
+                : { kind: "cave", cave: geometry as CaveScene },
+            quality,
+            erosion,
+          );
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
         }
@@ -139,7 +163,8 @@ export default function App() {
       firstBake.current ? 60 : 300,
     );
     return () => window.clearTimeout(id);
-  }, [demoId, geometry, quality]);
+  }, [demoId, geometry, quality, erosion]);
+  useEffect(() => engineRef.current?.setErosionView(eroView), [eroView]);
 
   useEffect(() => engineRef.current?.setOverlayData(canyon.splines, cave?.objects ?? []), [canyon.splines, cave]);
   useEffect(() => {
@@ -169,7 +194,7 @@ export default function App() {
   const switchDemo = (id: DemoId) => {
     if (id === demoId) return;
     setDemoId(id);
-    setTab(id === "canyon" ? "terrain" : "tools");
+    setTab(id === "mountain" ? "erosion" : id === "canyon" ? "terrain" : "tools");
   };
 
   useEffect(() => {
@@ -187,7 +212,7 @@ export default function App() {
   }, [goTo, demoId]);
 
   const exportScene = () => {
-    const blob = new Blob([JSON.stringify({ demo: demoId, scene: geometry, look, water }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ demo: demoId, scene: geometry, look, water, erosion }, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `sdf-${demoId}.json`;
@@ -200,7 +225,10 @@ export default function App() {
       const data = JSON.parse(await file.text());
       const id: DemoId = data.demo ?? "canyon";
       if (!DEMOS[id] || !data.scene) throw new Error("bad file");
-      if (id === "canyon") {
+      if (data.erosion) setErosions((e) => ({ ...e, [id]: { ...e[id], ...data.erosion } }));
+      if (id === "mountain") {
+        setMountain({ ...defaultMountain, ...data.scene });
+      } else if (id === "canyon") {
         if (!data.scene.splines) throw new Error("bad file");
         const base = defaultScene();
         setCanyonState({ terrain: { ...base.terrain, ...data.scene.terrain }, rocks: { ...base.rocks, ...data.scene.rocks }, splines: data.scene.splines });
@@ -217,16 +245,19 @@ export default function App() {
   };
 
   const reset = () => {
-    if (demoId === "canyon") setCanyonState(defaultScene());
+    if (demoId === "mountain") setMountain({ ...defaultMountain });
+    else if (demoId === "canyon") setCanyonState(defaultScene());
     else setCaves((c) => ({ ...c, [demoId]: defaultCave(demoId) }));
     setLooks((l) => ({ ...l, [demoId]: { ...demo.look } }));
     setWaters((w) => ({ ...w, [demoId]: { ...demo.water } }));
+    setErosions((e) => ({ ...e, [demoId]: { ...e[demoId], ...defaultErosion, ...(demoId === "mountain" ? {} : { droplets: 80, stream: 0.2, erode: 0.25 }) } }));
     setObjSel("");
   };
 
   const reseed = () => {
     const seed = 1 + Math.floor(Math.random() * 99);
-    if (demoId === "canyon") setCanyonState((s) => ({ ...s, terrain: { ...s.terrain, seed } }));
+    if (demoId === "mountain") setMountain((m) => ({ ...m, seed }));
+    else if (demoId === "canyon") setCanyonState((s) => ({ ...s, terrain: { ...s.terrain, seed } }));
     else setCave((c) => ({ ...c, params: { ...c.params, seed } }));
   };
 
@@ -262,7 +293,7 @@ export default function App() {
   };
 
   const percent = Math.round(stats.progress * 100);
-  const tabs = demoId === "canyon" ? CANYON_TABS : CAVE_TABS;
+  const tabs = demoId === "mountain" ? MOUNTAIN_TABS : demoId === "canyon" ? CANYON_TABS : CAVE_TABS;
   const tools: [Tool, string, string][] = [
     ["camera", "Look", "Drag to look around"],
     ["splash", "Splash", "Click water to splash it"],
@@ -283,12 +314,21 @@ export default function App() {
 
       {!stats.ready && !error && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
-          <div className="text-sm font-medium text-zinc-300">Sculpting the {demo.label} SDF on your GPU…</div>
+          <div className="text-sm font-medium text-zinc-300">{demo.label}: {stats.stage || "Sculpting the SDF"}…</div>
           <div className="h-1.5 w-64 overflow-hidden rounded-full bg-white/10">
             <div className="h-full bg-amber-500 transition-all" style={{ width: `${percent}%` }} />
           </div>
           <div className="font-mono text-[11px] text-zinc-500">
             {percent}% · {(stats.voxels / 1e6).toFixed(1)}M voxels
+          </div>
+        </div>
+      )}
+
+      {stats.ready && stats.baking && !error && (
+        <div className="pointer-events-none absolute left-1/2 top-1/2 z-10 w-64 -translate-x-1/2 -translate-y-1/2 rounded-xl bg-black/70 p-3 text-center ring-1 ring-white/10 backdrop-blur">
+          <div className="text-[11px] text-zinc-200">{stats.stage}…</div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+            <div className="h-full bg-amber-500 transition-all" style={{ width: `${percent}%` }} />
           </div>
         </div>
       )}
@@ -381,7 +421,7 @@ export default function App() {
             </div>
             <div className="pointer-events-none flex items-center gap-2 rounded-lg bg-black/50 px-2.5 py-1 font-mono text-[10px] text-zinc-400 max-md:hidden">
               <span className={cn("h-1.5 w-1.5 rounded-full", stats.baking ? "animate-pulse bg-amber-400" : "bg-emerald-400")} />
-              {stats.baking ? `baking ${percent}%` : `${(stats.voxels / 1e6).toFixed(1)}M voxel SDF`}
+              {stats.baking ? `${stats.stage || "baking"} ${percent}%` : `${(stats.voxels / 1e6).toFixed(1)}M voxel SDF`}
               <span>· {stats.fps.toFixed(0)} fps</span>
               <span>· drag rotate · right-drag pan · wheel zoom · WASD QE fly</span>
             </div>
@@ -435,6 +475,19 @@ export default function App() {
                         const t = engineRef.current?.camera.target ?? [0, 0, 0];
                         return [t[0], t[2]];
                       }}
+                    />
+                  )}
+                  {tab === "erosion" && (
+                    <ErosionPanel
+                      erosion={erosion}
+                      apply={(e) => setErosions((all) => ({ ...all, [demoId]: e }))}
+                      mountain={demoId === "mountain" ? mountain : null}
+                      applyMountain={(m) => setMountain((old) => (JSON.stringify(old) === JSON.stringify(m) ? old : m))}
+                      view={eroView}
+                      setView={setEroView}
+                      isCave={isCave}
+                      busy={stats.baking}
+                      report={stats.erosion}
                     />
                   )}
                   {cave && tab === "tools" && (
