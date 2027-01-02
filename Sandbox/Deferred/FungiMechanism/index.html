@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Infested Dead Forest</title>
+<style>
+  body{margin:0;overflow:hidden;background:#0b100f;color:#ddd;font-family:sans-serif}
+  #bar{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#000a;padding:8px;border-radius:8px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="bar">
+  <select id="type">
+    <option value="0">Yellow veins</option><option value="1">Red veins</option>
+    <option value="2">White coral</option><option value="3">Yellow cups</option>
+  </select>
+  <label>Speed <input id="speed" type="range" min="0" max="8" value="2"></label>
+  <button id="burst">Spore burst</button>
+  <button id="close">Close-up</button>
+  <button id="wide">Whole forest</button>
+  <button id="reset">New forest</button>
+  <span id="info"></span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+
+const $=id=>document.getElementById(id), R=(a,b)=>a+Math.random()*(b-a);
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z), UP=V(0,1,0);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.25));
+renderer.setSize(innerWidth,innerHeight);
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x1a2422);
+scene.fog=new THREE.FogExp2(0x1a2422,.006);
+scene.environment=new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment()).texture;
+const camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,.3,800);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.maxPolarAngle=1.6;
+const moon=new THREE.DirectionalLight(0xcfe0ff,2);
+moon.position.set(-60,90,40);
+scene.add(moon);
+
+function wide(){camera.position.set(45,50,90);controls.target.set(0,10,0);}
+const gy=(x,z)=>Math.sin(x*.07)*Math.cos(z*.09)*3+Math.sin(x*.23+z*.17);
+
+// ---------- surface points the mold can crawl on ----------
+let pts,grid;
+const CELL=1.8;
+const key=(i,j,k)=>(i+100)+(j+100)*200+(k+100)*40000;
+const cell=v=>[Math.floor(v.x/CELL),Math.floor(v.y/CELL),Math.floor(v.z/CELL)];
+function addPoint(p,n){
+  const pt={p,n,used:false,w:1,parent:null};
+  pts.push(pt);
+  const k=key(...cell(p));
+  if(!grid.has(k)) grid.set(k,[]);
+  grid.get(k).push(pt);
+}
+function near(v,rad,fn){
+  const [i,j,k]=cell(v);
+  for(let a=-1;a<2;a++) for(let b=-1;b<2;b++) for(let c=-1;c<2;c++){
+    const list=grid.get(key(i+a,j+b,k+c));
+    if(list) for(const q of list){const d=q.p.distanceTo(v);if(d<rad) fn(q,d);}
+  }
+}
+
+// ---------- dead wood ----------
+const woodMat=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.85,envMapIntensity:.3});
+let parts,wood,ground;
+function limb(path,r0,r1){
+  const curve=new THREE.CatmullRomCurve3(path), len=curve.getLength();
+  const seg=Math.max(3,Math.ceil(len/1.5)), rad=Math.max(5,Math.min(16,Math.round(r0*7)));
+  const f=curve.computeFrenetFrames(seg,false), pos=[], col=[], idx=[], c=new THREE.Color();
+  const ph=R(0,6), tone=R(.7,1.3);
+  const dir=(i,a)=>f.normals[i].clone().multiplyScalar(Math.cos(a)).addScaledVector(f.binormals[i],Math.sin(a));
+  for(let i=0;i<=seg;i++){
+    const t=i/seg, o=curve.getPointAt(t), r=r0+(r1-r0)*t;
+    for(let j=0;j<=rad;j++){
+      const a=j/rad*Math.PI*2, ridge=Math.sin(a*5+ph+t*3);
+      o.clone().addScaledVector(dir(i,a),r*(1+.13*ridge)).toArray(pos,pos.length);
+      c.setHSL(.08,.18,(.07+.04*ridge+R(0,.025))*tone);
+      col.push(c.r,c.g,c.b);
+      if(i<seg&&j<rad){
+        const q=i*(rad+1)+j, s=q+rad+1;
+        idx.push(q,q+1,s,q+1,s+1,s);
+      }
+    }
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));
+  g.setIndex(idx);
+  parts.push(g);
+  const steps=Math.ceil(len/.85);
+  for(let i=0;i<=steps;i++){
+    const t=i/steps, o=curve.getPointAt(t), r=r0+(r1-r0)*t;
+    const around=Math.max(3,Math.ceil(r*6.28/.85));
+    for(let j=0;j<around;j++){
+      const n=dir(Math.round(t*seg),(j+R(0,.6))/around*6.283);
+      const p=o.clone().addScaledVector(n,r*1.12);
+      if(p.y>gy(p.x,p.z)-.3) addPoint(p,n);
+    }
+  }
+}
+// crooked bent path starting at a, heading in direction d
+function crook(a,d,len,bend,lift){
+  const path=[a], dir=d.clone().normalize();
+  for(let i=1;i<=4;i++){
+    dir.add(V(R(-bend,bend),R(-bend,bend)+lift,R(-bend,bend))).normalize();
+    path.push(path[i-1].clone().addScaledVector(dir,len/4));
+  }
+  return path;
+}
+function tree(x,z){
+  const r=R(1,2.8), h=R(18,46), base=V(x,gy(x,z)-1,z);
+  const trunk=crook(base,UP,h,.16,.15);
+  limb(trunk,r,r*.5);
+  const top=trunk[4];
+  for(let i=0;i<4;i++)   // snapped, splintered top
+    limb(crook(top.clone().add(V(R(-.4,.4)*r,-1,R(-.4,.4)*r)),UP,R(2,6),.2,0),r*.22,.03);
+  const curve=new THREE.CatmullRomCurve3(trunk);
+  for(let i=0,n=R(3,7);i<n;i++){
+    const t=R(.35,.92), a=R(0,6.28), br=r*(1-t*.5)*R(.3,.55);
+    const path=crook(curve.getPointAt(t),V(Math.cos(a),R(0,.8),Math.sin(a)),R(6,16),.5,0);
+    limb(path,br,.07);
+    limb(crook(path[2],V(R(-1,1),R(-.2,1),R(-1,1)),R(3,7),.6,0),br*.4,.05);
+  }
+  for(let i=0,n=R(5,8),off=R(0,6);i<n;i++){   // roots hugging the ground
+    const a=off+i/n*6.283, len=R(6,15), path=[V(x,gy(x,z)+r*1.6,z)];
+    for(let s=1;s<=6;s++){
+      const d=r*.6+len*s/6, px=x+Math.cos(a)*d+R(-1,1), pz=z+Math.sin(a)*d+R(-1,1);
+      path.push(V(px,gy(px,pz)+Math.max(-.3,r*(.8-s*.25))+R(0,.4),pz));
+    }
+    limb(path,r*.55,.1);
+  }
+}
+function buildForest(){
+  parts=[];
+  const spots=[];
+  for(let tries=0;spots.length<38&&tries<3000;tries++){
+    const x=R(-68,68), z=R(-68,68);
+    if(spots.every(s=>Math.hypot(s[0]-x,s[1]-z)>14)){spots.push([x,z]);tree(x,z);}
+  }
+  for(let i=0;i<14;i++){   // fallen logs
+    const x=R(-55,55), z=R(-55,55), a=R(0,6.28), r=R(.8,1.7);
+    limb([-2,-1,0,1,2].map(s=>{
+      const px=x+Math.cos(a)*s*5, pz=z+Math.sin(a)*s*5;
+      return V(px,gy(px,pz)+r*.6,pz);
+    }),r,r*.7);
+  }
+  wood=new THREE.Mesh(mergeGeometries(parts),woodMat);
+  wood.geometry.computeVertexNormals();
+  parts.forEach(g=>g.dispose());
+  const g=new THREE.PlaneGeometry(170,170,170,170).rotateX(-Math.PI/2);
+  const p=g.attributes.position, col=[], c=new THREE.Color();
+  for(let i=0;i<p.count;i++){
+    const x=p.getX(i), z=p.getZ(i);
+    p.setY(i,gy(x,z)+R(-.12,.12));
+    c.setHSL(R(.06,.11),.3,R(.018,.055));
+    col.push(c.r,c.g,c.b);
+  }
+  g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));
+  g.computeVertexNormals();
+  ground=new THREE.Mesh(g,woodMat);
+  scene.add(wood,ground);
+  for(let x=-75;x<75;x+=1.15) for(let z=-75;z<75;z+=1.15){
+    const px=x+R(-.3,.3), pz=z+R(-.3,.3);
+    addPoint(V(px,gy(px,pz)+.15,pz),UP);
+  }
+}
+
+// ---------- slime molds ----------
+const COLOR=[0xffd800,0xe0200c,0xe4f4ff,0xeaf21a];
+const RATE=[.16,.16,.05,.08];
+const mat=(color,o={})=>new THREE.MeshStandardMaterial({color,roughness:.2,emissive:color,emissiveIntensity:.18,...o});
+function pool(geo,m,max){
+  const mesh=new THREE.InstancedMesh(geo,m,max);
+  mesh.frustumCulled=false;mesh.count=0;mesh.max=max;scene.add(mesh);
+  return mesh;
+}
+// glassy coral cluster
+const bits=[];
+for(let i=0;i<30;i++){
+  const d=V(R(-1,1),R(.1,1.2),R(-1,1)).normalize(), len=R(.7,1.15), tip=d.clone().multiplyScalar(len);
+  const q=new THREE.Quaternion().setFromUnitVectors(UP,d);
+  bits.push(new THREE.CylinderGeometry(.08,.13,len,5,1,true).applyQuaternion(q).translate(tip.x/2,tip.y/2,tip.z/2));
+  bits.push(new THREE.SphereGeometry(.15,8,6).translate(tip.x,tip.y,tip.z));
+}
+const cylinder=new THREE.CylinderGeometry(1,1,1,6,1,true), ball=new THREE.SphereGeometry(1,6,5);
+const veins=[0,1,2].map(i=>pool(cylinder,mat(COLOR[i]),i<2?22000:8000));
+const joints=[0,1,2].map(i=>pool(ball,veins[i].material,i<2?11000:4000));
+const coral=pool(mergeGeometries(bits),mat(COLOR[2],{transparent:true,opacity:.82,roughness:.05}),700);
+const cups=pool(new THREE.CylinderGeometry(1,.55,.35,12).translate(0,.2,0),mat(COLOR[3],{roughness:.45}),6000);
+
+let colonies,items,young,covered;
+const obj=new THREE.Object3D();
+function place(it){
+  const g=it.grow;
+  if(it.a){   // vein piece
+    const r=it.type===2?.07:Math.min(.55,.06+.03*Math.pow(it.node.w,.45));
+    const d=it.b.clone().sub(it.a), len=d.length();
+    obj.position.copy(it.a).addScaledVector(d,g/2);
+    obj.quaternion.setFromUnitVectors(UP,d.normalize());
+    obj.scale.set(r,len*g,r);
+    obj.updateMatrix();
+    veins[it.type].setMatrixAt(it.i,obj.matrix);
+    obj.position.copy(it.a).lerp(it.b,g);
+    obj.scale.setScalar(r*1.05);
+    obj.updateMatrix();
+    if(it.j!==null) joints[it.type].setMatrixAt(it.j,obj.matrix);
+    veins[it.type].instanceMatrix.needsUpdate=joints[it.type].instanceMatrix.needsUpdate=true;
+  }else{      // coral cluster or cup
+    obj.position.copy(it.pos);
+    obj.quaternion.setFromUnitVectors(UP,it.n);
+    obj.scale.setScalar(it.size*g);
+    obj.updateMatrix();
+    it.mesh.setMatrixAt(it.i,obj.matrix);
+    it.mesh.instanceMatrix.needsUpdate=true;
+  }
+}
+function add(it){items.push(it);young.push(it);place(it);}
+function vein(type,a,b,node){
+  const m=veins[type], j=joints[type];
+  if(m.count<m.max) add({type,a,b,node,grow:.05,i:m.count++,j:j.count<j.max?j.count++:null});
+}
+function fruit(mesh,pos,n,size){
+  if(mesh.count<mesh.max) add({mesh,pos,n,size,grow:.05,i:mesh.count++});
+}
+function claim(col,pt,parent){
+  pt.used=true;pt.parent=parent;covered++;
+  col.front.push(pt);col.nodes.push(pt);
+  const type=col.type;
+  if(type<3&&parent){
+    for(let m=parent,i=0;m&&i<80;m=m.parent,i++) m.w++;
+    const lift=q=>q.p.clone().addScaledVector(q.n,.08);
+    const a=lift(parent), b=lift(pt);
+    const mid=a.clone().add(b).multiplyScalar(.5).addScaledVector(pt.n,.2)
+      .add(V(R(-.25,.25),R(-.25,.25),R(-.25,.25)));
+    vein(type,a,mid,pt);vein(type,mid,b,pt);
+  }
+  if(type===2&&Math.random()<.09) fruit(coral,pt.p,pt.n,R(.4,1.4));
+  if(type===3) for(let i=0;i<2;i++){
+    const p=pt.p.clone().add(V(R(-.5,.5),R(-.5,.5),R(-.5,.5)).projectOnPlane(pt.n));
+    fruit(cups,p,pt.n,.08+Math.pow(Math.random(),3)*.65);
+  }
+  // keep gaps between strands so they look like veins
+  near(pt.p,type<2?.95:.7,q=>{if(!q.used){q.used=true;covered++;}});
+}
+function seed(type,pt){
+  const col={type,front:[],nodes:[]};
+  colonies.push(col);
+  claim(col,pt,null);
+}
+function spread(){
+  for(const col of colonies){
+    const f=col.front;
+    for(let t=Math.min(30,Math.ceil(f.length*RATE[col.type]));t>0&&f.length;t--){
+      // mostly grow from the newest tips so strands race outward
+      const i=Math.random()<.6?f.length-1-(Math.random()*Math.min(25,f.length)|0):Math.random()*f.length|0;
+      const from=f[i], open=[];
+      near(from.p,1.8,q=>{if(!q.used&&q.n.dot(from.n)>-.2) open.push(q);});
+      if(open.length) claim(col,open[Math.random()*open.length|0],from);
+      else f.splice(i,1);
+    }
+  }
+}
+
+// ---------- spores ----------
+const MAXS=4000, sPos=new Float32Array(MAXS*3), sCol=new Float32Array(MAXS*3);
+const sGeo=new THREE.BufferGeometry();
+sGeo.setAttribute('position',new THREE.BufferAttribute(sPos,3));
+sGeo.setAttribute('color',new THREE.BufferAttribute(sCol,3));
+const cloud=new THREE.Points(sGeo,new THREE.PointsMaterial({size:.45,vertexColors:true,transparent:true,opacity:.85,depthWrite:false,blending:THREE.AdditiveBlending}));
+cloud.frustumCulled=false;
+scene.add(cloud);
+const spores=new Array(MAXS).fill(null);
+let next=0;
+function puff(type,at,count){
+  const c=new THREE.Color(COLOR[type]);
+  for(let k=0;k<count;k++){
+    spores[next]={type,life:0,p:at.clone(),v:V(R(-.12,.12),R(.05,.3),R(-.12,.12))};
+    c.toArray(sCol,next*3);
+    next=(next+1)%MAXS;
+  }
+  sGeo.attributes.color.needsUpdate=true;
+}
+function drift(t){
+  spores.forEach((s,i)=>{
+    if(s){
+      s.v.multiplyScalar(.97);
+      s.v.x+=.003+R(-.006,.006);s.v.y-=.0025;s.v.z+=Math.sin(t*.3)*.002+R(-.006,.006);
+      s.p.add(s.v);
+      let dead=++s.life>600||s.p.y<gy(s.p.x,s.p.z);
+      if(!dead&&s.life>50&&s.life%5===0){
+        let hit;
+        near(s.p,.9,q=>{if(!q.used) hit=q;});
+        if(hit){
+          if(Math.random()<.06&&colonies.length<90) seed(s.type,hit);
+          dead=true;
+        }
+      }
+      if(s.p.y<gy(s.p.x,s.p.z)+.5&&Math.random()<.003&&colonies.length<90){
+        let hit;
+        near(s.p,1.2,q=>{if(!q.used) hit=q;});
+        if(hit) seed(s.type,hit);
+      }
+      if(dead) spores[i]=s=null;
+    }
+    if(s) s.p.toArray(sPos,i*3); else sPos.set([0,-999,0],i*3);
+  });
+  sGeo.attributes.position.needsUpdate=true;
+}
+const randomNode=()=>{
+  const c=colonies[Math.random()*colonies.length|0];
+  return [c.type,c.nodes[Math.random()*c.nodes.length|0]];
+};
+
+// ---------- controls ----------
+function reset(){
+  if(wood){scene.remove(wood,ground);wood.geometry.dispose();ground.geometry.dispose();}
+  pts=[];grid=new Map();colonies=[];items=[];young=[];covered=0;
+  for(const m of [...veins,...joints,coral,cups]) m.count=0;
+  spores.fill(null);
+  buildForest();
+  const low=pts.filter(q=>q.p.y<7&&Math.hypot(q.p.x,q.p.z)<45);
+  for(let i=0;i<12;i++){
+    const q=low[Math.random()*low.length|0];
+    if(!q.used) seed(i%4,q);
+  }
+  wide();
+}
+$('reset').onclick=reset;
+$('wide').onclick=wide;
+$('burst').onclick=()=>{for(let i=0;i<20;i++){const [t,n]=randomNode();puff(t,n.p,60);}};
+$('close').onclick=()=>{
+  const type=+$('type').value;
+  const list=colonies.filter(c=>c.type===type);
+  if(!list.length) return;
+  const c=list[Math.random()*list.length|0], q=c.nodes[c.nodes.length*.3|0];
+  controls.target.copy(q.p);
+  camera.position.copy(q.p).addScaledVector(q.n,9).add(V(0,3,0));
+};
+const ray=new THREE.Raycaster();
+let down;
+renderer.domElement.addEventListener('pointerdown',e=>down=[e.clientX,e.clientY]);
+renderer.domElement.addEventListener('pointerup',e=>{
+  if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>5) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2),camera);
+  const hit=ray.intersectObjects([wood,ground])[0];
+  if(!hit) return;
+  let best,bd=9;
+  near(hit.point,1.8,(q,d)=>{if(d<bd){best=q;bd=d;}});
+  if(best){const t=+$('type').value;seed(t,best);puff(t,best.p,60);}
+});
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+
+reset();
+let frame=0;
+renderer.setAnimationLoop(ms=>{
+  const speed=+$('speed').value;
+  for(let i=0;i<speed;i++) spread();
+  if(speed&&frame%12===0){const [t,n]=randomNode();puff(t,n.p,30);}
+  drift(ms/1000);
+  young=young.filter(it=>{it.grow=Math.min(1,it.grow+.04);place(it);return it.grow<1;});
+  if(++frame%90===0) items.forEach(place);   // thicken old veins
+  $('info').textContent=`Colonies: ${colonies.length} | Infested: ${(covered/pts.length*100).toFixed(1)}%`;
+  controls.update();
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
