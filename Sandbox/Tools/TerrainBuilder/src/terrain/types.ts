@@ -63,7 +63,7 @@ export interface RockParams {
   cutters: number;
 }
 
-export type PaletteName = "sandstone" | "limestone" | "granite" | "basalt";
+export type PaletteName = "sandstone" | "limestone" | "granite" | "basalt" | "golden" | "slate" | "karst";
 
 export interface LookParams {
   palette: PaletteName;
@@ -75,10 +75,10 @@ export interface LookParams {
   fog: number;
   detail: number;
   moss: number;
-  animate: boolean;
   shadows: boolean;
-  water: boolean;
-  waterLevel: number;
+  /** light-shaft strength */
+  shafts: number;
+  bloom: number;
   lanterns: number;
   headlamp: number;
   cutY: number;
@@ -129,4 +129,78 @@ export interface BuiltScene {
   mesas: [number, number, number, number][];
   /** x, y, z, radius */
   lights: [number, number, number, number][];
+}
+
+export type DemoId = "canyon" | "cavern" | "arches" | "karst";
+
+export type CaveType =
+  | "chamber"
+  | "passage"
+  | "shaft"
+  | "wall"
+  | "pillar"
+  | "boulder"
+  | "ledge"
+  | "stairs"
+  | "pool"
+  | "stream"
+  | "path"
+  | "lantern"
+  | "spring";
+
+/** One editable cave-building tool. SDF operations run in list order. */
+export interface CaveObject {
+  id: string;
+  name: string;
+  type: CaveType;
+  enabled: boolean;
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  /** degrees around +Y */
+  yaw: number;
+  rough: number;
+  blend: number;
+}
+
+export interface CaveParams {
+  seed: number;
+  /** height of the solid rock the cave is carved out of (0 or less = open air) */
+  massifTop: number;
+  rough: number;
+  strata: number;
+  strataSize: number;
+  tilt: number;
+  flute: number;
+  pits: number;
+  floorNoise: number;
+  ripples: number;
+  /** floor drop per metre towards -Z (a beach running into the sea) */
+  slope: number;
+  streamWidth: number;
+  streamDepth: number;
+  grass: number;
+}
+
+export interface CaveScene {
+  params: CaveParams;
+  objects: CaveObject[];
+}
+
+export interface WaterParams {
+  enabled: boolean;
+  animate: boolean;
+  level: number;
+  /** still: closed basin, sea: swell from the far side, river: head difference drives a current */
+  mode: "still" | "sea" | "river";
+  waveHeight: number;
+  wavePeriod: number;
+  flow: number;
+  ripple: number;
+  clarity: number;
+  rain: number;
+  splash: number;
 }

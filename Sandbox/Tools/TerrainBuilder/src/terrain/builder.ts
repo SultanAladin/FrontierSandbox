@@ -120,16 +120,16 @@ function buildCliff(ctx: Ctx) {
   const jit = jitterOf(ctx);
   const step = (size * 1.35) / densityOf(ctx);
   const samples = resample(spline.points, step);
-  samples.forEach((s, i) => {
+  samples.forEach((s) => {
     const height = Math.max(2, s.r);
     const columnar = rng.next() < 0.18;
     if (columnar) {
       // a protruding buttress made of tall vertical blocks
       const n = 2 + Math.floor(rng.next() * 2);
       for (let c = 0; c < n; c++) {
-        const h = height * rng.range(0.4, 0.62);
+        const h = height * rng.range(0.28, 0.42);
         rock(ctx, {
-          pos: [s.x + rng.signed() * size * 0.6, s.y + h * 0.75, s.z + rng.signed() * size * 0.6],
+          pos: [s.x + rng.signed() * size * 0.6, s.y + h * 0.85, s.z + rng.signed() * size * 0.6],
           scale: [size * rng.range(0.45, 0.75), h, size * rng.range(0.45, 0.75)],
           quat: eulerQuat(rng.range(0, 6.28), tiltOf(ctx, 0.15), tiltOf(ctx, 0.15)),
           type: 2,
@@ -152,15 +152,6 @@ function buildCliff(ctx: Ctx) {
         scale: [size * rng.range(0.75, 1.35), tall, size * rng.range(0.7, 1.1) * (1.15 - frac * 0.35)],
         quat: eulerQuat(yawFromTangent(s.tangent) + rng.signed() * 0.5 * jit, tiltOf(ctx, 0.25), tiltOf(ctx, 0.3)),
         type: rng.next() < 0.6 ? 1 : 0,
-      });
-    }
-    // crown boulders on the lip
-    if (i % 2 === 0) {
-      const r = size * rng.range(0.4, 0.75);
-      rock(ctx, {
-        pos: [s.x - s.normal[0] * size * 0.3, s.y + height + r * 0.2, s.z - s.normal[2] * size * 0.3],
-        scale: [r * 1.2, r * 0.8, r],
-        type: 0,
       });
     }
   });

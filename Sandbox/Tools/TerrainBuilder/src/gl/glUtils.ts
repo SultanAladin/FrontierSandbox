@@ -16,9 +16,9 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   return sh;
 }
 
-export function createProgram(gl: WebGL2RenderingContext, fragment: string): Program {
+export function createProgram(gl: WebGL2RenderingContext, fragment: string, vertex: string = FULLSCREEN_VS): Program {
   const prog = gl.createProgram()!;
-  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, FULLSCREEN_VS));
+  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, vertex));
   gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, fragment));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) {
@@ -59,5 +59,16 @@ export function createDataTexture(gl: WebGL2RenderingContext, w: number, h: numb
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, w, h);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  return tex;
+}
+
+export function createTexture2D(gl: WebGL2RenderingContext, w: number, h: number, internalFormat: number, filter: number, levels = 1): WebGLTexture {
+  const tex = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, internalFormat, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   return tex;
 }

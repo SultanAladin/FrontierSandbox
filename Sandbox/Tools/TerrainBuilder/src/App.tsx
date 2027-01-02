@@ -1,23 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { VIEW_PRESETS } from "./gl/camera";
-import { TerrainEngine, type EngineStats } from "./gl/engine";
-import { defaultLook, defaultScene } from "./terrain/defaults";
-import type { LookParams, Quality, Scene } from "./terrain/types";
+import { TerrainEngine, type EngineStats, type Tool } from "./gl/engine";
+import { defaultScene } from "./terrain/defaults";
+import { defaultCave, DEMO_ORDER, DEMOS, makeObject, TOOLS } from "./terrain/demos";
+import type { CaveScene, CaveType, DemoId, LookParams, Quality, Scene, Vec3, WaterParams } from "./terrain/types";
+import { CaveShapePanel, CaveToolsPanel } from "./ui/CavePanel";
 import { Button } from "./ui/controls";
 import { LookPanel, RockPanel, TerrainPanel } from "./ui/Panels";
 import { SplinePanel } from "./ui/SplinePanel";
+import { WaterPanel } from "./ui/WaterPanel";
 import { cn } from "./utils/cn";
 
-type Tab = "terrain" | "rocks" | "splines" | "look";
+type Tab = "terrain" | "rocks" | "splines" | "tools" | "shape" | "water" | "look";
+type CaveId = Exclude<DemoId, "canyon">;
 
-const TABS: { id: Tab; label: string }[] = [
-  { id: "terrain", label: "Terrain" },
-  { id: "rocks", label: "Rocks" },
-  { id: "splines", label: "Splines" },
-  { id: "look", label: "Look" },
-];
+const CANYON_TABS: [Tab, string][] = [["terrain", "Terrain"], ["rocks", "Rocks"], ["splines", "Splines"], ["water", "Water"], ["look", "Look"]];
+const CAVE_TABS: [Tab, string][] = [["tools", "Tools"], ["shape", "Shape"], ["water", "Water"], ["look", "Look"]];
 
-const initialStats: EngineStats = { fps: 0, progress: 0, baking: true, rocks: 0, segments: 0, voxels: 0, bakeMs: 0, ready: false };
+const initialStats: EngineStats = { fps: 0, progress: 0, baking: true, primitives: 0, voxels: 0, bakeMs: 0, ready: false, particles: 0 };
+
+// the demo and quality can be set from the URL, e.g. index.html#arches,high
+const hashParts = () => window.location.hash.slice(1).split(",");
+const initialDemo = (): DemoId => DEMO_ORDER.find((d) => hashParts().includes(d)) ?? "cavern";
+const initialQuality = (): Quality =>
+  (["draft", "medium", "high", "ultra"] as Quality[]).find((q) => hashParts().includes(q)) ?? (window.innerWidth < 800 ? "draft" : "medium");
+
+const perDemo = <T,>(fn: (id: DemoId) => T): Record<DemoId, T> => ({ canyon: fn("canyon"), cavern: fn("cavern"), arches: fn("arches"), karst: fn("karst") });
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -25,44 +32,52 @@ export default function App() {
   const engineRef = useRef<TerrainEngine | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const [scene, setSceneState] = useState<Scene>(defaultScene);
-  const [look, setLookState] = useState<LookParams>(defaultLook);
-  const [quality, setQuality] = useState<Quality>(() => {
-    // the quality can be forced with a URL hash, e.g. index.html#draft
-    const hash = window.location.hash.slice(1);
-    if (hash === "draft" || hash === "medium" || hash === "high" || hash === "ultra") return hash;
-    return window.innerWidth < 800 ? "draft" : "medium";
-  });
+  const [demoId, setDemoId] = useState<DemoId>(initialDemo);
+  const [canyon, setCanyonState] = useState<Scene>(defaultScene);
+  const [caves, setCaves] = useState<Record<CaveId, CaveScene>>(() => ({ cavern: defaultCave("cavern"), arches: defaultCave("arches"), karst: defaultCave("karst") }));
+  const [looks, setLooks] = useState(() => perDemo((id) => ({ ...DEMOS[id].look })));
+  const [waters, setWaters] = useState(() => perDemo((id) => ({ ...DEMOS[id].water })));
+  const [quality, setQuality] = useState<Quality>(initialQuality);
   const [renderScale, setRenderScale] = useState(0.7);
   const [stats, setStats] = useState<EngineStats>(initialStats);
   const [mapImage, setMapImage] = useState<HTMLCanvasElement | null>(null);
-  const [tab, setTab] = useState<Tab>("terrain");
+  const [tab, setTab] = useState<Tab>(() => (initialDemo() === "canyon" ? "terrain" : "tools"));
   const [uiVisible, setUiVisible] = useState(true);
   const [panelOpen, setPanelOpen] = useState(() => window.innerWidth >= 800);
-  const [view, setView] = useState("overview");
-  const [selection, setSelection] = useState({ id: "cave-main", point: 0 });
+  const [view, setView] = useState("");
+  const [tool, setTool] = useState<Tool>("splash");
+  const [placing, setPlacing] = useState<CaveType | null>(null);
+  const [splineSel, setSplineSel] = useState({ id: "cave-main", point: 0 });
+  const [objSel, setObjSel] = useState("");
   const [error, setError] = useState("");
 
-  const setScene = useCallback((fn: (s: Scene) => Scene) => setSceneState(fn), []);
-  const setLook = useCallback(
-    <K extends keyof LookParams>(k: K, v: LookParams[K]) => setLookState((l) => ({ ...l, [k]: v })),
-    [],
+  const demo = DEMOS[demoId];
+  const look = looks[demoId];
+  const water = waters[demoId];
+  const cave = demoId === "canyon" ? null : caves[demoId];
+
+  const setCanyon = useCallback((fn: (s: Scene) => Scene) => setCanyonState(fn), []);
+  const setCave = useCallback(
+    (fn: (c: CaveScene) => CaveScene) => setCaves((all) => (demoId === "canyon" ? all : { ...all, [demoId]: fn(all[demoId]) })),
+    [demoId],
   );
+  const setLook = useCallback(
+    <K extends keyof LookParams>(k: K, v: LookParams[K]) => setLooks((l) => ({ ...l, [demoId]: { ...l[demoId], [k]: v } })),
+    [demoId],
+  );
+  const setWater = useCallback((patch: Partial<WaterParams>) => setWaters((w) => ({ ...w, [demoId]: { ...w[demoId], ...patch } })), [demoId]);
 
   /* engine lifecycle */
   useEffect(() => {
     let engine: TerrainEngine;
     try {
-      engine = new TerrainEngine(canvasRef.current!, overlayRef.current!, defaultLook);
+      engine = new TerrainEngine(canvasRef.current!, overlayRef.current!, DEMOS[initialDemo()].look);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return;
     }
     engine.onStats = setStats;
     engine.onMap = setMapImage;
-    const first = VIEW_PRESETS[0];
-    engine.camera.lookFrom(first.pos, first.target, first.mode);
-    engine.camera.dist *= Math.max(1, 1 / (window.innerWidth / window.innerHeight));
     engineRef.current = engine;
     const lost = (e: Event) => {
       e.preventDefault();
@@ -77,65 +92,102 @@ export default function App() {
     };
   }, []);
 
-  /* rebake (debounced) whenever the geometry changes */
-  const firstBake = useRef(true);
+  const goTo = useCallback(
+    (id: string) => {
+      const preset = DEMOS[demoId].views.find((p) => p.id === id);
+      const engine = engineRef.current;
+      if (!preset || !engine) return;
+      engine.camera.lookFrom(preset.pos, preset.target, preset.mode);
+      // pull back on portrait screens so the whole scene stays in frame
+      const narrow = Math.max(1, 1 / (window.innerWidth / window.innerHeight));
+      if (preset.mode === "orbit") engine.camera.dist *= narrow;
+      setView(id);
+      setLooks((l) => ({ ...l, [demoId]: { ...l[demoId], cutY: preset.cutY ?? 36, cutZ: 48 } }));
+      engine.invalidate();
+    },
+    [demoId],
+  );
+
+  /* switching demo */
   useEffect(() => {
-    const delay = firstBake.current ? 60 : 220;
-    const id = window.setTimeout(() => {
-      firstBake.current = false;
-      try {
-        engineRef.current?.bake(scene, quality);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    }, delay);
-    return () => window.clearTimeout(id);
-  }, [scene, quality]);
+    engineRef.current?.setDemo(DEMOS[demoId]);
+    setMapImage(null);
+    setPlacing(null);
+    setObjSel("");
+    goTo(DEMOS[demoId].views[0].id);
+  }, [demoId, goTo]);
 
   useEffect(() => engineRef.current?.setLook(look), [look]);
-  useEffect(() => engineRef.current?.setSplines(scene.splines), [scene.splines]);
+  useEffect(() => engineRef.current?.setWater(water), [water]);
+
+  /* rebake (debounced) whenever the geometry changes */
+  const firstBake = useRef(true);
+  const geometry = demoId === "canyon" ? canyon : caves[demoId];
+  useEffect(() => {
+    const id = window.setTimeout(
+      () => {
+        firstBake.current = false;
+        try {
+          engineRef.current?.bake(demoId === "canyon" ? { kind: "canyon", scene: geometry as Scene } : { kind: "cave", cave: geometry as CaveScene }, quality);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      },
+      firstBake.current ? 60 : 300,
+    );
+    return () => window.clearTimeout(id);
+  }, [demoId, geometry, quality]);
+
+  useEffect(() => engineRef.current?.setOverlayData(canyon.splines, cave?.objects ?? []), [canyon.splines, cave]);
   useEffect(() => {
     const e = engineRef.current;
     if (!e) return;
     e.renderScale = renderScale;
-    e.selectedSpline = selection.id;
+    e.selected = demoId === "canyon" ? splineSel.id : objSel;
+    e.tool = placing ? "place" : tool;
+    e.onPlace = (p: Vec3) => {
+      if (!placing) return;
+      // carving tools are centred on the clicked surface, solids stand on it
+      const lift = placing === "lantern" ? 2.5 : placing === "spring" ? 10 : placing === "pillar" ? 6 : placing === "wall" ? 7 : placing === "boulder" ? 0.5 : 0;
+      const o = makeObject(placing, Math.round(p[0] * 4) / 4, Math.round((p[1] + lift) * 4) / 4, Math.round(p[2] * 4) / 4);
+      setCave((c) => ({ ...c, objects: [...c.objects, o] }));
+      setObjSel(o.id);
+      setPlacing(null);
+    };
     e.invalidate();
-  }, [renderScale, selection]);
-  // palette, water level etc. also affect the top-down map
-  useEffect(() => {
-    const id = window.setTimeout(() => engineRef.current?.renderMap(), 250);
-    return () => window.clearTimeout(id);
-  }, [look.palette, look.waterLevel, look.water, look.moss]);
+  }, [renderScale, splineSel, objSel, demoId, tool, placing, setCave]);
 
-  const goTo = useCallback((id: string) => {
-    const preset = VIEW_PRESETS.find((p) => p.id === id);
-    const engine = engineRef.current;
-    if (!preset || !engine) return;
-    engine.camera.lookFrom(preset.pos, preset.target, preset.mode);
-    // pull back on portrait screens so the whole scene stays in frame
-    if (preset.mode === "orbit") engine.camera.dist *= Math.max(1, 1 / (window.innerWidth / window.innerHeight));
-    setView(id);
-    setLookState((l) => ({ ...l, cutY: preset.cutY ?? 36, cutZ: 48 }));
-    engine.invalidate();
-  }, []);
+  /* the palette also affects the plan map */
+  useEffect(() => {
+    const id = window.setTimeout(() => engineRef.current?.renderMap(), 300);
+    return () => window.clearTimeout(id);
+  }, [look.palette, look.moss]);
+
+  const switchDemo = (id: DemoId) => {
+    if (id === demoId) return;
+    setDemoId(id);
+    setTab(id === "canyon" ? "terrain" : "tools");
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
       if (tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.toLowerCase() === "h") setUiVisible((v) => !v);
+      if (e.key === "Escape") setPlacing(null);
+      const views = DEMOS[demoId].views;
       const n = Number(e.key);
-      if (n >= 1 && n <= VIEW_PRESETS.length) goTo(VIEW_PRESETS[n - 1].id);
+      if (n >= 1 && n <= views.length) goTo(views[n - 1].id);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [goTo]);
+  }, [goTo, demoId]);
 
   const exportScene = () => {
-    const blob = new Blob([JSON.stringify({ scene, look }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ demo: demoId, scene: geometry, look, water }, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "sdf-terrain.json";
+    a.download = `sdf-${demoId}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
@@ -143,105 +195,155 @@ export default function App() {
   const importScene = async (file: File) => {
     try {
       const data = JSON.parse(await file.text());
-      if (!data.scene?.splines || !data.scene?.terrain || !data.scene?.rocks) throw new Error("bad file");
-      const base = defaultScene();
-      setSceneState({
-        terrain: { ...base.terrain, ...data.scene.terrain },
-        rocks: { ...base.rocks, ...data.scene.rocks },
-        splines: data.scene.splines,
-      });
-      setLookState({ ...defaultLook, ...data.look });
+      const id: DemoId = data.demo ?? "canyon";
+      if (!DEMOS[id] || !data.scene) throw new Error("bad file");
+      if (id === "canyon") {
+        if (!data.scene.splines) throw new Error("bad file");
+        const base = defaultScene();
+        setCanyonState({ terrain: { ...base.terrain, ...data.scene.terrain }, rocks: { ...base.rocks, ...data.scene.rocks }, splines: data.scene.splines });
+      } else {
+        if (!data.scene.objects) throw new Error("bad file");
+        setCaves((c) => ({ ...c, [id]: { params: { ...defaultCave(id).params, ...data.scene.params }, objects: data.scene.objects } }));
+      }
+      setLooks((l) => ({ ...l, [id]: { ...DEMOS[id].look, ...data.look } }));
+      setWaters((w) => ({ ...w, [id]: { ...DEMOS[id].water, ...data.water } }));
+      switchDemo(id);
     } catch {
-      window.alert("That file is not a valid terrain scene.");
+      window.alert("That file is not a valid scene.");
     }
   };
 
-  const busy = stats.baking;
+  const reset = () => {
+    if (demoId === "canyon") setCanyonState(defaultScene());
+    else setCaves((c) => ({ ...c, [demoId]: defaultCave(demoId) }));
+    setLooks((l) => ({ ...l, [demoId]: { ...demo.look } }));
+    setWaters((w) => ({ ...w, [demoId]: { ...demo.water } }));
+    setObjSel("");
+  };
+
+  const reseed = () => {
+    const seed = 1 + Math.floor(Math.random() * 99);
+    if (demoId === "canyon") setCanyonState((s) => ({ ...s, terrain: { ...s.terrain, seed } }));
+    else setCave((c) => ({ ...c, params: { ...c.params, seed } }));
+  };
+
   const percent = Math.round(stats.progress * 100);
+  const tabs = demoId === "canyon" ? CANYON_TABS : CAVE_TABS;
+  const tools: [Tool, string, string][] = [
+    ["camera", "Look", "Drag to look around"],
+    ["splash", "Splash", "Click water to splash it"],
+    ["boulder", "Boulder", "Click to drop a rock"],
+    ["pour", "Pour", "Hold to pour water"],
+  ];
 
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-[#0a0b0e] font-sans text-zinc-200">
-      <canvas ref={canvasRef} className="absolute inset-0 h-full w-full cursor-grab touch-none active:cursor-grabbing" />
+      <canvas ref={canvasRef} className={cn("absolute inset-0 h-full w-full touch-none", placing || tool !== "camera" ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing")} />
       <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full" />
 
       {error && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/80 p-6">
-          <pre className="max-h-[80vh] max-w-2xl overflow-auto whitespace-pre-wrap rounded-xl bg-zinc-900 p-5 text-xs text-red-300 ring-1 ring-red-500/30">
-            {error}
-          </pre>
+          <pre className="max-h-[80vh] max-w-2xl overflow-auto whitespace-pre-wrap rounded-xl bg-zinc-900 p-5 text-xs text-red-300 ring-1 ring-red-500/30">{error}</pre>
         </div>
       )}
 
       {!stats.ready && !error && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
-          <div className="text-sm font-medium text-zinc-300">Sculpting the SDF on your GPU…</div>
+          <div className="text-sm font-medium text-zinc-300">Sculpting the {demo.label} SDF on your GPU…</div>
           <div className="h-1.5 w-64 overflow-hidden rounded-full bg-white/10">
             <div className="h-full bg-amber-500 transition-all" style={{ width: `${percent}%` }} />
           </div>
           <div className="font-mono text-[11px] text-zinc-500">
-            {percent}% · {stats.rocks} rocks · {(stats.voxels / 1e6).toFixed(1)}M voxels
+            {percent}% · {(stats.voxels / 1e6).toFixed(1)}M voxels
           </div>
         </div>
       )}
 
       {!uiVisible && (
-        <button
-          type="button"
-          onClick={() => setUiVisible(true)}
-          className="absolute right-3 top-3 rounded-lg bg-black/55 px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/10 backdrop-blur hover:text-white"
-        >
+        <button type="button" onClick={() => setUiVisible(true)} className="absolute right-3 top-3 rounded-lg bg-black/55 px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/10 backdrop-blur hover:text-white">
           Show UI (H)
         </button>
       )}
 
       {uiVisible && (
         <>
-          {/* title + view presets */}
-          <div className="pointer-events-none absolute left-3 right-3 top-3 flex flex-col items-start gap-2 md:right-[356px]">
-            <div className="pointer-events-auto rounded-xl bg-black/60 px-3.5 py-2 ring-1 ring-white/10 backdrop-blur">
-              <h1 className="text-sm font-semibold tracking-tight text-white">
-                Strata<span className="text-amber-400">Forge</span>
-                <span className="ml-2 text-[10px] font-normal text-zinc-500">GPU SDF terrain builder</span>
-              </h1>
-            </div>
-            <nav className="pointer-events-auto flex flex-wrap gap-1 rounded-xl bg-black/60 p-1 ring-1 ring-white/10 backdrop-blur">
-              {VIEW_PRESETS.map((p, i) => (
+          <div className={cn("pointer-events-none absolute left-3 right-3 top-3 flex flex-col items-start gap-2", panelOpen && "md:right-[356px]")}>
+            <nav className="pointer-events-auto flex max-w-full flex-wrap gap-1 rounded-xl bg-black/65 p-1 ring-1 ring-white/10 backdrop-blur">
+              {DEMO_ORDER.map((id, i) => (
+                <button
+                  type="button"
+                  key={id}
+                  onClick={() => switchDemo(id)}
+                  className={cn("rounded-lg px-3 py-1.5 text-left", demoId === id ? "bg-amber-500 text-black" : "text-zinc-300 hover:bg-white/10")}
+                >
+                  <span className="block text-[11px] font-semibold">
+                    {i + 1} · {DEMOS[id].label}
+                  </span>
+                  <span className={cn("block text-[9px] max-md:hidden", demoId === id ? "text-black/65" : "text-zinc-500")}>{DEMOS[id].blurb}</span>
+                </button>
+              ))}
+            </nav>
+            <nav className="pointer-events-auto flex flex-wrap gap-1 rounded-xl bg-black/55 p-1 ring-1 ring-white/10 backdrop-blur">
+              {demo.views.map((p) => (
                 <button
                   type="button"
                   key={p.id}
                   onClick={() => goTo(p.id)}
-                  className={cn(
-                    "rounded-lg px-2.5 py-1 text-[11px]",
-                    view === p.id ? "bg-amber-500 font-medium text-black" : "text-zinc-400 hover:bg-white/10 hover:text-white",
-                  )}
+                  className={cn("rounded-lg px-2.5 py-1 text-[11px]", view === p.id ? "bg-white/15 text-white" : "text-zinc-400 hover:bg-white/10 hover:text-white")}
                 >
-                  <span className="mr-1 opacity-50">{i + 1}</span>
                   {p.label}
                 </button>
               ))}
             </nav>
           </div>
 
-          {/* side panel */}
+          {/* interaction tools */}
+          <div className={cn("absolute left-3 flex flex-col items-start gap-1.5", panelOpen ? "bottom-3 max-md:bottom-[56%]" : "bottom-16")}>
+            {placing && (
+              <div className="rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-medium text-black">
+                Click a surface to place: {TOOLS[placing].label} (Esc cancels)
+              </div>
+            )}
+            <div className="flex gap-1 rounded-xl bg-black/65 p-1 ring-1 ring-white/10 backdrop-blur">
+              {tools.map(([id, label, title]) => (
+                <button
+                  type="button"
+                  key={id}
+                  title={title}
+                  onClick={() => {
+                    setTool(id);
+                    setPlacing(null);
+                  }}
+                  className={cn("rounded-lg px-3 py-1.5 text-[11px] font-medium", tool === id && !placing ? "bg-sky-400 text-black" : "text-zinc-300 hover:bg-white/10")}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="pointer-events-none flex items-center gap-2 rounded-lg bg-black/50 px-2.5 py-1 font-mono text-[10px] text-zinc-400 max-md:hidden">
+              <span className={cn("h-1.5 w-1.5 rounded-full", stats.baking ? "animate-pulse bg-amber-400" : "bg-emerald-400")} />
+              {stats.baking ? `baking ${percent}%` : `${(stats.voxels / 1e6).toFixed(1)}M voxel SDF`}
+              <span>· {stats.fps.toFixed(0)} fps</span>
+              <span>· drag rotate · right-drag pan · wheel zoom · WASD QE fly</span>
+            </div>
+          </div>
+
           <aside
             className={cn(
-              "absolute bottom-3 right-3 flex w-[336px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-[#111318]/92 shadow-2xl ring-1 ring-white/10 backdrop-blur-md",
-              panelOpen ? "top-3 max-md:top-[45%]" : "",
+              "absolute right-3 flex w-[336px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-[#111318]/92 shadow-2xl ring-1 ring-white/10 backdrop-blur-md",
+              panelOpen ? "bottom-3 top-3 max-md:top-[45%]" : "bottom-3",
             )}
           >
             <div className="flex items-center gap-1 border-b border-white/5 p-2">
               {panelOpen ? (
-                TABS.map((t) => (
+                tabs.map(([id, label]) => (
                   <button
                     type="button"
-                    key={t.id}
-                    onClick={() => setTab(t.id)}
-                    className={cn(
-                      "flex-1 rounded-lg py-1.5 text-[11px] font-medium",
-                      tab === t.id ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-200",
-                    )}
+                    key={id}
+                    onClick={() => setTab(id)}
+                    className={cn("flex-1 rounded-lg py-1.5 text-[11px] font-medium", tab === id ? "bg-white/10 text-white" : "text-zinc-500 hover:text-zinc-200")}
                   >
-                    {t.label}
+                    {label}
                   </button>
                 ))
               ) : (
@@ -258,16 +360,16 @@ export default function App() {
             {panelOpen && (
               <>
                 <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-                  {tab === "terrain" && <TerrainPanel scene={scene} setScene={setScene} />}
-                  {tab === "rocks" && <RockPanel scene={scene} setScene={setScene} />}
-                  {tab === "splines" && (
+                  {demoId === "canyon" && tab === "terrain" && <TerrainPanel scene={canyon} setScene={setCanyon} />}
+                  {demoId === "canyon" && tab === "rocks" && <RockPanel scene={canyon} setScene={setCanyon} />}
+                  {demoId === "canyon" && tab === "splines" && (
                     <SplinePanel
-                      scene={scene}
-                      setScene={setScene}
+                      scene={canyon}
+                      setScene={setCanyon}
                       mapImage={mapImage}
-                      selectedId={selection.id}
-                      selectedPoint={selection.point}
-                      onSelect={(id, point) => setSelection({ id, point })}
+                      selectedId={splineSel.id}
+                      selectedPoint={splineSel.point}
+                      onSelect={(id, point) => setSplineSel({ id, point })}
                       showSplines={look.showSplines}
                       setShowSplines={(v) => setLook("showSplines", v)}
                       focus={() => {
@@ -276,29 +378,30 @@ export default function App() {
                       }}
                     />
                   )}
-                  {tab === "look" && (
-                    <LookPanel
-                      look={look}
-                      setLook={setLook}
-                      quality={quality}
-                      setQuality={setQuality}
-                      renderScale={renderScale}
-                      setRenderScale={setRenderScale}
+                  {cave && tab === "tools" && (
+                    <CaveToolsPanel
+                      demo={demo}
+                      cave={cave}
+                      setCave={setCave}
+                      mapImage={mapImage}
+                      selected={objSel}
+                      onSelect={setObjSel}
+                      showMarkers={look.showSplines}
+                      setShowMarkers={(v) => setLook("showSplines", v)}
+                      placing={placing}
+                      setPlacing={setPlacing}
+                      focus={() => engineRef.current?.camera.target ?? [0, 0, 0]}
                     />
                   )}
+                  {cave && tab === "shape" && <CaveShapePanel cave={cave} setCave={setCave} />}
+                  {tab === "water" && <WaterPanel water={water} setWater={setWater} onReset={() => engineRef.current?.resetWater()} particles={stats.particles} />}
+                  {tab === "look" && <LookPanel look={look} setLook={setLook} quality={quality} setQuality={setQuality} renderScale={renderScale} setRenderScale={setRenderScale} />}
                 </div>
                 <div className="flex flex-wrap gap-1.5 border-t border-white/5 p-2">
-                  <Button variant="primary" onClick={() => setScene((s) => ({ ...s, terrain: { ...s.terrain, seed: 1 + Math.floor(Math.random() * 99) } }))}>
+                  <Button variant="primary" onClick={reseed}>
                     Reseed
                   </Button>
-                  <Button
-                    onClick={() => {
-                      setSceneState(defaultScene());
-                      setLookState(defaultLook);
-                    }}
-                  >
-                    Reset
-                  </Button>
+                  <Button onClick={reset}>Reset</Button>
                   <Button onClick={exportScene}>Export</Button>
                   <Button onClick={() => fileRef.current?.click()}>Import</Button>
                   <Button onClick={() => engineRef.current?.screenshot()}>Snapshot</Button>
@@ -317,23 +420,6 @@ export default function App() {
               </>
             )}
           </aside>
-
-          {/* status */}
-          <div className="pointer-events-none absolute bottom-3 left-3 space-y-2 max-md:hidden">
-            <div className="rounded-lg bg-black/55 px-3 py-2 text-[10px] leading-relaxed text-zinc-400 ring-1 ring-white/10 backdrop-blur">
-              Drag: rotate · Right/Shift-drag: pan · Wheel: zoom · WASD + Q/E: fly (Shift = fast) · 1–8: views · H: hide UI
-            </div>
-            <div className="inline-flex items-center gap-3 rounded-lg bg-black/55 px-3 py-1.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/10 backdrop-blur">
-              <span className="flex items-center gap-1.5">
-                <span className={cn("h-1.5 w-1.5 rounded-full", busy ? "animate-pulse bg-amber-400" : "bg-emerald-400")} />
-                {busy ? `baking ${percent}%` : `baked ${(stats.bakeMs / 1000).toFixed(1)}s`}
-              </span>
-              <span>{stats.rocks} rocks</span>
-              <span>{stats.segments} carve segs</span>
-              <span>{(stats.voxels / 1e6).toFixed(1)}M voxels</span>
-              <span>{stats.fps.toFixed(0)} fps drawn</span>
-            </div>
-          </div>
         </>
       )}
     </div>

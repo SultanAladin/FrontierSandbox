@@ -124,16 +124,13 @@ export function LookPanel({ look, setLook, quality, setQuality, renderScale, set
         <Slider label="Sky ambient" value={look.ambient} min={0} max={2.5} onChange={(v) => setLook("ambient", v)} />
         <Slider label="Exposure" value={look.exposure} min={0.4} max={2.5} onChange={(v) => setLook("exposure", v)} />
         <Slider label="Fog" value={look.fog} min={0} max={2} onChange={(v) => setLook("fog", v)} />
+        <Slider label="Light shafts" value={look.shafts} min={0} max={2.5} onChange={(v) => setLook("shafts", v)} />
+        <Slider label="Glow" value={look.bloom} min={0} max={2} onChange={(v) => setLook("bloom", v)} />
         <Toggle label="Soft shadows" value={look.shadows} onChange={(v) => setLook("shadows", v)} />
       </Section>
-      <Section title="Cave lighting">
+      <Section title="Lanterns & headlamp">
         <Slider label="Lanterns" value={look.lanterns} min={0} max={3} onChange={(v) => setLook("lanterns", v)} />
         <Slider label="Explorer headlamp" value={look.headlamp} min={0} max={3} onChange={(v) => setLook("headlamp", v)} />
-      </Section>
-      <Section title="River">
-        <Toggle label="Water" value={look.water} onChange={(v) => setLook("water", v)} />
-        <Toggle label="Animate ripples" value={look.animate} onChange={(v) => setLook("animate", v)} />
-        <Slider label="Water level" value={look.waterLevel} min={-1} max={9} step={0.05} unit=" m" onChange={(v) => setLook("waterLevel", v)} />
       </Section>
       <Section title="GPU quality">
         <p className="mb-1 text-[10px] text-zinc-500">SDF volume resolution</p>
@@ -158,6 +155,7 @@ export function LookPanel({ look, setLook, quality, setQuality, renderScale, set
             { value: 2, label: "Normals" },
             { value: 3, label: "Steps" },
             { value: 4, label: "AO" },
+            { value: 5, label: "GI" },
           ]}
         />
       </Section>
